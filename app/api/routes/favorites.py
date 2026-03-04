@@ -1,25 +1,114 @@
 """
-Favorites routes.
+Favorites management API endpoints.
 """
 
-from fastapi import APIRouter
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.api.deps import get_current_user
+from app.models.favorite import FavoriteCreate, FavoriteResponse, IsFavoritedResponse
+from app.services.favorites_service import FavoritesService, ValidationError
 
 router = APIRouter()
 
 
-@router.get("/")
-async def get_favorites():
-    """Get all favorites."""
-    return {"favorites": []}
+@router.get("/", tags=["Favorites"], response_model=List[FavoriteResponse])
+async def list_all_favorites(
+    current_user_id: int = Depends(get_current_user),
+    service: FavoritesService = Depends(FavoritesService)
+):
+    """List all favorites for the current user."""
+    try:
+        return service.get_user_favorites(current_user_id)
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
-@router.post("/")
-async def add_favorite():
-    """Add a favorite meal."""
-    return {"message": "Favorite added"}
+@router.get("/user/{user_id}", tags=["Favorites"], response_model=List[FavoriteResponse])
+async def get_user_favorites(
+    user_id: int,
+    current_user_id: int = Depends(get_current_user),
+    service: FavoritesService = Depends(FavoritesService)
+):
+    """Get favorites for a specific user."""
+    if user_id != current_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access these favorites")
+    try:
+        return service.get_user_favorites(current_user_id)
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
-@router.delete("/{favorite_id}")
-async def remove_favorite(favorite_id: int):
-    """Remove a favorite."""
-    return {"favorite_id": favorite_id, "message": "Favorite removed"}
+@router.post(
+    "/",
+    tags=["Favorites"],
+    response_model=FavoriteResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_favorite(
+    request: FavoriteCreate,
+    current_user_id: int = Depends(get_current_user),
+    service: FavoritesService = Depends(FavoritesService),
+):
+    """Add a meal to user's favorites."""
+    try:
+        result = service.add_favorite(current_user_id, request.meal_id)
+        return result["data"]
+    except ValidationError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.delete(
+    "/{user_id}/{meal_id}",
+    tags=["Favorites"],
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_favorite(
+    user_id: int,
+    meal_id: int,
+    current_user_id: int = Depends(get_current_user),
+    service: FavoritesService = Depends(FavoritesService)
+):
+    """Remove a meal from user's favorites."""
+    if user_id != current_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this favorite")
+    try:
+        success = service.remove_favorite(current_user_id, meal_id)
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Meal {meal_id} not found in favorites for user {user_id}",
+            )
+        return None
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@router.get(
+    "/is_favorited/{user_id}/{meal_id}",
+    tags=["Favorites"],
+    response_model=IsFavoritedResponse,
+)
+async def is_favorite(
+    user_id: int,
+    meal_id: int,
+    current_user_id: int = Depends(get_current_user),
+    service: FavoritesService = Depends(FavoritesService)
+):
+    """Check if a meal is favorited by the given user."""
+    if user_id != current_user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access this favorite")
+    try:
+        is_favorited = service.is_user_favorited_meal(current_user_id, meal_id)
+        return IsFavoritedResponse(
+            user_id=user_id,
+            meal_id=meal_id,
+            is_favorited=is_favorited,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))

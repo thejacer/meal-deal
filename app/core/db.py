@@ -2,11 +2,10 @@
 Database connection module.
 """
 
-from sqlmodel import SQLModel, create_engine, Session
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.core.config import get_settings
-
 
 settings = get_settings()
 

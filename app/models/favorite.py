@@ -2,11 +2,10 @@
 Favorite model for meal deal application.
 """
 
-from __future__ import annotations
-
 from datetime import datetime, timezone
 from typing import Optional
 
+from pydantic import BaseModel
 from sqlmodel import Field, SQLModel
 
 
@@ -16,11 +15,34 @@ def get_datetime_utc() -> datetime:
 
 
 class Favorite(SQLModel):
-    """Favorite database model."""
+    """Favorite relation between user and meal."""
 
     __tablename__ = "favorite"
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    user_id: str = Field(foreign_key="user.id", nullable=False)
-    meal_id: str = Field(foreign_key="meal.id", nullable=False)
+    user_id: int = Field(foreign_key="user.id", nullable=False, default=1)
+    meal_id: int = Field(foreign_key="meal.id", nullable=False, default=1)
     created_at: Optional[datetime] = Field(default_factory=get_datetime_utc)
+
+
+class FavoriteCreate(BaseModel):
+    """Request model for creating a favorite."""
+
+    meal_id: int
+
+
+class FavoriteResponse(BaseModel):
+    """Response model for a favorite."""
+
+    id: int
+    user_id: int
+    meal_id: int
+    created_at: Optional[datetime] = None
+
+
+class IsFavoritedResponse(BaseModel):
+    """Response model for checking if a meal is favorited."""
+
+    user_id: int
+    meal_id: int
+    is_favorited: bool

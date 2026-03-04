@@ -4,9 +4,9 @@ Main FastAPI application for meal deal.
 
 from fastapi import FastAPI
 
+from app.api.main import api_router
 from app.core.config import get_settings
 from app.core.db import create_db_and_tables
-from app.api.main import api_router
 
 settings = get_settings()
 

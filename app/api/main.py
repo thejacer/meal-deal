@@ -4,7 +4,7 @@ Main API router aggregator.
 
 from fastapi import APIRouter
 
-from app.api.routes import auth, meals, favorites, sharing
+from app.api.routes import auth, favorites, meals, sharing
 
 api_router = APIRouter()
 api_router.include_router(auth.router, prefix="/auth", tags=["authentication"])
