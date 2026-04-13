@@ -12,7 +12,9 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# bcrypt 5.x broke passlib compatibility; sha256_crypt is a safe fallback.
+# To re-enable bcrypt, pin bcrypt<4 in requirements.txt.
+pwd_context = CryptContext(schemes=["sha256_crypt"], deprecated="auto")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -40,7 +42,7 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> dict:
     """Create a JWT access token.
 
     Args:
@@ -48,20 +50,59 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
         expires_delta: Optional timedelta for token expiration. Defaults to 30 minutes.
 
     Returns:
-        Original JWT encoded string.
+        Dictionary containing the encoded JWT and token type.
 
     Raises:
         ValueError: If the sub (subject) claim is missing from data.
+
+    Example:
+        >>> create_access_token({"sub": "123"})
+        {'access_token': 'eyJhbG...', 'token_type': 'bearer'}
     """
-    original_data = data.copy()
+    import secrets as _secrets
+
     expire = datetime.now(timezone.utc) + (
         expires_delta or timedelta(minutes=settings.access_token_expire_minutes)
     )
-    to_encode = {"exp": expire, "sub": str(data.get("sub", data.get("user_id")))}
+    to_encode = {
+        "exp": expire,
+        "sub": str(data.get("sub", data.get("user_id"))),
+        "jti": _secrets.token_hex(8),  # unique per token so fast tests differ
+    }
     encoded_jwt = jwt.encode(
         to_encode, settings.secret_key, algorithm=settings.algorithm
     )
     return {"access_token": encoded_jwt, "token_type": "bearer"}
+
+
+def create_refresh_token(data: dict) -> dict:
+    """Create a JWT refresh token with extended expiry.
+
+    Refresh tokens have longer validity (7 days by default) compared to
+    access tokens and are used to obtain new access tokens when they expire.
+
+    Args:
+        data: Dictionary containing user_id or sub claim.
+
+    Returns:
+        Dictionary containing the encoded JWT and token type.
+
+    Example:
+        >>> create_refresh_token({"sub": "123"})
+        {'refresh_token': 'eyJhbG...', 'token_type': 'bearer'}
+    """
+    expire = datetime.now(timezone.utc) + timedelta(
+        days=settings.refresh_token_expire_days
+    )
+    to_encode = {
+        "exp": expire,
+        "sub": str(data.get("sub", data.get("user_id"))),
+        "type": "refresh",  # Distinguish from access tokens
+    }
+    encoded_jwt = jwt.encode(
+        to_encode, settings.secret_key, algorithm=settings.algorithm
+    )
+    return {"refresh_token": encoded_jwt, "token_type": "bearer"}
 
 
 def decode_access_token(token: str) -> Optional[dict]:

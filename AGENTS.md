@@ -1,166 +1,191 @@
 # Meal Deal Application - AGENTS.md
 
 ## Overview
-Weekly meal planning application using AI to generate lunch and dinner meals with support for leftovers, user authentication, meal sharing, and favorites management.
+Weekly meal planning application using AI to generate lunch/dinner meals with leftovers, auth, sharing, and favorites. Built with FastAPI, SQLModel, PostgreSQL backend and React/TypeScript frontend. Full-stack Docker Compose setup.
 
 ## Build/Lint/Test Commands
 
-### Development Setup
+### Local Development (Backend)
 ```bash
-# Install dependencies
 pip install -r requirements.txt
-
-# Run development server
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### Lint Commands
+### Local Development (Frontend)
 ```bash
-# Run linting
-ruff check .
+cd frontend && npm run dev        # Vite dev server on port 3010
+npm run build                     # Production TypeScript + Vite build
+npm run lint                      # ESLint (strict mode, --max-warnings 0)
+```
 
-# Run type checking
-mypy .
+### Docker/Docker-Compose
+```bash
+docker compose up --build               # Dev (hot-reload backend & frontend)
+docker compose --profile prod up        # Production build
+docker compose exec backend python app/main.py
+docker compose down -v                  # Stop and remove volumes
+```
 
-# Run both
-ruff check . && mypy .
+### Lint Commands (Python)
+```bash
+ruff check .              # Linter (line-length=88, py311, select E,W,F,I,B,C4)
+ruff format .             # Formatter (double quotes, space indentation)
+mypy .                    # Type checker (strict mode with disallow_untyped_defs)
+ruff check . --fix        # Auto-fix issues
 ```
 
 ### Test Commands
 ```bash
-# Run all tests
-pytest tests/ -v
-
-# Run a single test file
-pytest tests/test_meal_planner.py -v
-
-# Run a single test function
-pytest tests/test_meal_planner.py::test_function_name -v
-
-# Run tests with coverage
-pytest tests/ --cov=. --cov-report=html
-
-# Run specific test by keyword
-pytest tests/ -k "meal" -v
-
-# Run with verbose output and capture logs
-pytest tests/ -v -s --log-cli-level=INFO
+pytest tests/ -v                                # All tests
+pytest tests/test_auth_api.py -v                # Single file
+pytest tests/test_auth_api.py::test_login_success -v   # Single test function
+pytest tests/test_meals_api.py::TestMealsAPI -v # By class
+pytest tests/ -k "meal" -v                     # Keyword pattern
+pytest tests/ --cov=app --cov-report=html      # Coverage (requires pytest-cov)
 ```
 
-### MCP Server Configuration
-Connects to MCP server at `http://192.168.1.198:3000/sse` for Brave web search capabilities.
+### Test Configuration
+- **Database**: SQLite in-memory (`sqlite://`) patched into `app.core.db` via `/conftest.py`
+- **Fixtures**: Root `/conftest.py` auto-patches DB and cleans tables between tests; `tests/conftest.py` provides `db_session`, `_patch_app_db`
+- **Async**: `asyncio_mode = "auto"` in pytest config
+- Tests exempt from strict mypy (`disallow_untyped_defs = false`)
 
-## Code Style Guidelines
+### MCP Server
+Connects to `http://localhost:3000/sse` for Brave search via `mcp>=1.0.0`, `langchain-mcp==0.2.1`.
+
+## Python Code Style Guidelines
 
 ### Imports
-- Use absolute imports (e.g., `from app.models import Meal`)
-- Group imports in three sections: standard library, third-party, local
-- Import order: alphabetical within each group
-- Example:
+Use absolute imports, grouped and sorted alphabetically (stdlib → third-party → local):
 ```python
 import os
-from typing import List, optional
+from datetime import datetime
+from typing import List, Optional
 
-import fastapi
-from pydantic import basemodel
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
 
-from app.models import meal
-from app.services import meal_service
+from app.core.config import get_settings
+from app.models.user import User
 ```
 
-### Formatting
-- Use 4-space indentation
-- Maximum line length: 88 characters (Black standard)
-- One statement per line
-- Empty lines: one for methods/functions, two for modules/classes
+### Formatting (pyproject.toml)
+- 4-space indentation, double quotes for strings
+- Line length: 88 characters (Ruff)
+- Blank lines: one between functions, two between classes/modules
 
-### Type Hints
-- Use type hints for all function arguments and return values
-- Use `List`, `Dict`, `Optional` from `typing` module
-- Use Pydantic models for data structures
-- Example:
+### Type Hints (mypy strict mode)
+All functions must have type hints (`disallow_untyped_defs = true`, except tests):
 ```python
-def get_meals(user_id: int) -> List[Meal]:
-    return [meal async for meal in Meal.query.filter_by(user_id=user_id)]
+from typing import List, Optional
+from sqlmodel import SQLModel, select
+
+class MealCreate(SQLModel):
+    name: str
+    servings: int
+
+async def get_meals(user_id: int) -> List[Meal]:
+    result = await conn.execute(select(Meal).where(Meal.user_id == user_id))
+    return list(result.scalars().all())
 ```
 
 ### Naming Conventions
-- Files: lowercase with underscores (e.g., `meal_planner.py`)
-- Classes: PascalCase (e.g., `MealPlanner`)
-- Functions/Methods: lowercase with underscores (e.g., `generate_weekly_menu`)
-- Constants: uppercase with underscores (e.g., `MAX_MEALS_PER_WEEK`)
+- Files/modules: `snake_case` (`test_auth_api.py`)
+- Classes: `PascalCase` (`class UserBase(SQLModel)`)
+- Functions/methods: `snake_case` (`def validate_email()`)
+- Constants: `UPPER_SNAKE_CASE` (`TEST_DATABASE_URL`)
 
-### Error Handling
-- Use try/except for expected failures
-- Use assertions for debugging/invariant checks
-- Log errors with appropriate level (info, warning, error)
-- Example:
+### Error Handling & Documentation
+Use docstrings with Args/Returns/Raises; log errors before raising HTTPException:
 ```python
-try:
-    result = await meal_service.create_meal(data)
-except ValidationError as e:
-    logger.error(f"Failed to create meal: {e}")
-    raise
-```
+from fastapi import HTTPException, status
 
-### Documentation
-- Use docstrings for all public functions and classes
-- Follow Google or NumPy style for docstrings
-- Example:
-```python
-def generate_meal_plan(user_id: int) -> dict:
-    """Generate a meal plan for the specified user.
+async def create_meal(data: MealCreate) -> Meal:
+    """Create a new meal.
     
     Args:
-        user_id: The ID of the user to generate the plan for.
+        data: Meal creation data.
     
     Returns:
-        A dictionary containing the meal plan data.
+        Created meal object.
+    
+    Raises:
+        HTTPException: 400 on validation failure.
     """
-    # Implementation
+    try:
+        return await meal_service.create_meal(data)
+    except ValidationError as e:
+        logger.error(f"Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 ```
+
+## TypeScript Code Style (Frontend)
+- Config: `/frontend/tsconfig.json` enables `strict`, `noUnusedLocals`, `noUnusedParameters`
+- Target: ES2020, JSX: `react-jsx`
+- Imports: Prefer named imports; group by source (libs, components, hooks, utils)
+- Components: Functional with TypeScript interfaces for props
 
 ## AI Integration Guidelines
 
-### Brave MCP Server
-- Use Brave search via MCP for meal ideas and recipes
-- Cache results to minimize API calls
-- Handle rate limits appropriately
+### Supported Providers
+- **OpenAI** (`openai>=1.50.0`): Primary meal generation
+- **Google Gemini** (`google-generativeai>=0.7.0`): Alternative source
+- **Anthropic** (`anthropic>=0.40.0`): Claude support
+- **OpenRouter**: Fallback routing across providers
+- **llama.cpp**: Local inference via `LLAMACPP_URL=http://localhost:8080`
 
-### AI Processing
-- Hybrid approach: local inference + cloud APIs
-- Validate AI outputs before returning results
-- Handle AI errors gracefully with fallbacks
-- Log AI interactions for analytics
+### MCP Server Integration
+```python
+from langchain_mcp import MCPServer
+mcp_server = MCPServer(url=os.getenv("MCP_SERVER_URL"))
+async with mcp_server:
+    results = await mcp_server.search("healthy meal ideas")
+```
 
-### Meal Planning Workflow
-1. Generate weekly menu using AI
-2. Pass each meal to AI for detailed planning
-3. Generate instructions and ingredients
-4. Support leftovers configuration
-5. Allow user favorites integration
+### Best Practices
+- Cache AI responses, validate structured outputs, implement fallback chains
+- Handle rate limits with exponential backoff, log all AI interactions
+
+## Environment Variables
+```bash
+DATABASE_URL=postgresql://meal_user:meal_password@localhost:5433/meal_deal_db  # Local port
+MCP_SERVER_URL=http://localhost:3000/sse
+SECRET_KEY=your-secret-key              # Generate: openssl rand -hex 32
+ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=30
+REFRESH_TOKEN_EXPIRE_DAYS=7
+OPENAI_API_KEY=sk-...                   # Never commit actual keys
+```
 
 ## Project Structure
 ```
-app/
-    ├── __init__.py
-    ├── main.py
-    ├── api/
-    ├── models/
-    ├── services/
-    └── tests/
+meal-deal-app/
+├── app/
+│   ├── main.py                 # FastAPI entry point
+│   ├── api/                    # API layer & routers (routes/, schemas/)
+│   ├── core/                   # config, db, security, ai providers, mcp
+│   ├── crud/                   # Database operations
+│   ├── models/                 # SQLModel database tables
+│   └── services/               # Business logic
+├── tests/                      # Pytest test suite with fixtures
+├── frontend/                   # React + TypeScript + Vite + Tailwind
+├── conftest.py                 # Root pytest fixtures (DB patching)
+├── docker-compose.yml          # Full-stack compose (postgres, backend, frontend)
+├── pyproject.toml              # Ruff, Mypy, Pytest configuration
+└── requirements.txt            # Python dependencies
 ```
 
-## Dependencies
-- FastAPI
-- Pydantic
-- SQLAlchemy
-- Pytest
-- Ruff
-- MyPy
-- Uvicorn
+## Key Dependencies
+- **Core**: fastapi>=0.135.0, uvicorn>=0.41.0, sqlmodel>=0.0.37, pydantic>=2.12.0
+- **Database**: asyncpg>=0.29.0, psycopg2-binary>=2.9.9, sqlalchemy[asyncio]>=2.0.48
+- **Auth**: python-jose[cryptography]>=3.5.0, passlib[bcrypt]>=1.7.4
+- **AI/MCP**: mcp>=1.0.0, langchain>=0.3.0, openai>=1.50.0, anthropic>=0.40.0
+- **Testing**: pytest>=9.0.0, pytest-asyncio>=1.3.0, httpx>=0.28.0
+- **Quality**: ruff>=0.15.0, mypy>=1.19.0 (strict mode)
 
-## Environment Variables
-- `DATABASE_URL`: Database connection string
-- `MCP_SERVER_URL`: MCP server URL for Brave search
-- `API_KEYS`: API keys for external services
+## Important Notes
+1. Python target version: 3.11
+2. Docker: Postgres on port 5433 locally (internal: 5432); frontend dev on 3010
+3. Tests use SQLite in-memory via `conftest.py` DB patching
+4. Coverage: `pip install pytest-cov` then `pytest tests/ --cov=app --cov-report=html`
+5. Never commit API keys; use environment variables

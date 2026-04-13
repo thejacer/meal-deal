@@ -24,10 +24,10 @@ class UserBase(SQLModel):
     is_superuser: bool = False
 
 
-class User(UserBase):
+class User(UserBase, table=True):
     """User database model."""
 
-    __tablename__ = "user"
+    __tablename__ = "user"  # pyright: ignore
 
     id: Optional[int] = Field(default=None, primary_key=True)
     created_at: Optional[datetime] = Field(default_factory=get_datetime_utc)

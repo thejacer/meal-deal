@@ -14,10 +14,10 @@ def get_datetime_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class Favorite(SQLModel):
+class Favorite(SQLModel, table=True):
     """Favorite relation between user and meal."""
 
-    __tablename__ = "favorite"
+    __tablename__ = "favorite"  # pyright: ignore
 
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="user.id", nullable=False, default=1)

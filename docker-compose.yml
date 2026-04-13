@@ -1,9 +1,27 @@
-version: '3.8'
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Meal Deal – full stack compose
+#   docker compose up --build          → dev (hot-reload backend)
+#   docker compose --profile prod up   → production build
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql://meal_user:meal_password@postgres:5432/meal_deal_db
+  MCP_SERVER_URL: ${MCP_SERVER_URL:-http://172.20.0.2:3000/sse}
+  SECRET_KEY: ${SECRET_KEY:-change-me-in-production-use-openssl-rand-hex-32}
+  ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+  REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+  APP_NAME: "Meal Deal App"
+  DEBUG: ${DEBUG:-false}
 
 services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
   postgres:
     image: postgres:15-alpine
     container_name: meal_deal_postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: meal_user
       POSTGRES_PASSWORD: meal_password
@@ -16,7 +34,85 @@ services:
       test: ["CMD-SHELL", "pg_isready -U meal_user -d meal_deal_db"]
       interval: 5s
       timeout: 5s
+      retries: 10
+    networks:
+      - mealdeal
+
+  # ── FastAPI backend ─────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meal_deal_backend
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Development: mount source so uvicorn --reload picks up changes
+    volumes:
+      - .:/app
+    command: >
+      uvicorn app.main:app
+        --host 0.0.0.0
+        --port 8000
+        --reload
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 15s
+      timeout: 5s
       retries: 5
+      start_period: 10s
+    networks:
+      - mealdeal
+      - mcp_network
+
+  # ── React frontend (dev – vite dev server) ──────────────────────────────────
+  frontend:
+    image: node:20-alpine
+    container_name: meal_deal_frontend
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules        # anonymous volume so host node_modules don't shadow
+    ports:
+      - "3010:3010"
+    environment:
+      VITE_API_URL: http://backend:8000
+    command: sh -c "npm ci --frozen-lockfile && npm run dev -- --host 0.0.0.0"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - mealdeal
+
+  # ── React frontend (prod – nginx static) ───────────────────────────────────
+  frontend-prod:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: meal_deal_frontend_prod
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    profiles:
+      - prod
+    networks:
+      - mealdeal
 
 volumes:
   postgres_data:
+
+networks:
+  mealdeal:
+    driver: bridge
+  mcp_network:
+    external: true
+    name: new_couchdb_mcp_default
