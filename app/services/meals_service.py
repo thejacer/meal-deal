@@ -11,7 +11,12 @@ from sqlmodel import Session, select
 
 from app.models.ai_provider import AITask, MealReroll
 from app.models.favorite import Favorite
-from app.models.meal import Meal
+from app.models.meal import (  # noqa: F401
+    STATUS_APPROVED,
+    STATUS_COMPLETED,
+    STATUS_PROCESSING,
+    Meal,
+)
 from app.models.share import Share
 from app.models.user import User
 from app.models.week_plan import DayOfWeek, MealSlot, WeekPlan, WeekPlanMeal
@@ -415,18 +420,22 @@ class MealsService:
 
         return meal
 
-    def get_master_ingredients_list(self, user_id: int) -> dict:
-        """Get aggregated master list of ingredients from all completed meals.
+    def get_master_ingredients_list(
+        self, user_id: int, week_plan_ids: Optional[list[int]] = None
+    ) -> dict:
+        """Get aggregated master list of ingredients from completed meals.
 
         Parses ingredients_json from all completed meals for the user,
         deduplicates and sorts them, and returns a master shopping list.
+        Optionally filters to specific week plans for time-bound views.
 
         Args:
             user_id: ID of the user to get ingredients for.
+            week_plan_ids: Optional list of week plan IDs to filter by.
 
         Returns:
-            Dictionary with master_list (sorted unique ingredients),
-            by_meal (ingredients grouped by meal), and total_count.
+            Dictionary with master_list, by_meal, by_week (if filtered),
+            total_count and meal_count.
         """
         # Get all completed meals with ingredients
         statement = select(Meal).where(
@@ -434,6 +443,9 @@ class MealsService:
             Meal.status == "completed",
             Meal.ingredients_json.is_not(None),  # type: ignore[attr-defined]
         )
+        if week_plan_ids:
+            statement = statement.where(Meal.week_plan_id.in_(week_plan_ids))  # type: ignore[arg-type]
+
         meals = list(self.session.exec(statement).all())
 
         all_ingredients: list[str] = []
@@ -448,16 +460,45 @@ class MealsService:
                     # Normalize: strip whitespace
                     clean = [str(i).strip() for i in ingredients if str(i).strip()]
                     all_ingredients.extend(clean)
-                    by_meal.append(
-                        {
-                            "meal_id": meal.id,
-                            "meal_title": meal.title,
-                            "meal_type": meal.meal_type,
-                            "ingredients": clean,
-                        }
-                    )
+                    meal_dict: dict = {
+                        "meal_id": meal.id,
+                        "meal_title": meal.title,
+                        "meal_type": meal.meal_type,
+                        "ingredients": clean,
+                    }
+                    if meal.week_plan_id is not None:
+                        meal_dict["week_plan_id"] = meal.week_plan_id
+                    by_meal.append(meal_dict)
             except (json.JSONDecodeError, TypeError):
                 continue
+
+        # Build by_week grouping when a week filter is specified
+        by_week: list[dict] = []
+        if week_plan_ids and len(week_plan_ids) > 0:
+            week_stmt = select(WeekPlan).where(
+                WeekPlan.id.in_(week_plan_ids),  # type: ignore[arg-type]
+                WeekPlan.user_id == user_id,
+            )
+            week_plans = {wp.id: wp for wp in self.session.exec(week_stmt).all()}
+            meals_by_week: dict[int, list[dict]] = {}
+            for m in by_meal:
+                wp_id = m.get("week_plan_id")
+                if not wp_id:
+                    continue
+                if wp_id not in meals_by_week:
+                    meals_by_week[wp_id] = []
+                meals_by_week[wp_id].append(m)
+
+            for wp_id in sorted(meals_by_week.keys()):
+                wp = week_plans.get(wp_id)
+                by_week.append(
+                    {
+                        "plan_id": wp_id,
+                        "week_start": str(wp.week_start) if wp else "",
+                        "name": wp.name if wp else "",
+                        "meals": meals_by_week[wp_id],
+                    }
+                )
 
         # Deduplicate case-insensitively while preserving original casing
         seen: dict[str, str] = {}
@@ -471,6 +512,7 @@ class MealsService:
         return {
             "master_list": master_list,
             "by_meal": by_meal,
+            "by_week": by_week,
             "total_count": len(master_list),
             "meal_count": len(by_meal),
         }
@@ -485,10 +527,11 @@ class MealsService:
         return list(self.session.exec(statement).all())
 
     def get_current_week_plan(self, user_id: int) -> Optional[dict]:
-        """Get the most recent week plan for a user that has at least one completed meal.
+        """Get the most recent week plan for a user that has at least one saved meal.
 
-        Plans with only draft/approved meals (nothing completed yet) are treated as
-        unsaved and are NOT returned — a page refresh clears them.
+        Saved meals are those with status in ['approved', 'processing', 'completed'].
+        Plans with only draft/rejected meals (nothing saved yet) are treated as
+        cache-only and are NOT returned — a page refresh clears them.
 
         Args:
             user_id: The user ID to get the current plan for.
@@ -503,7 +546,8 @@ class MealsService:
         )
         for week_plan in self.session.exec(stmt).all():
             result = self.get_week_plan_with_meals(week_plan.id, user_id=user_id)  # type: ignore[arg-type]
-            if any(m.get("status") == "completed" for m in result.get("meals", [])):
+            saved_statuses = {"approved", "processing", "completed"}
+            if any(m.get("status") in saved_statuses for m in result.get("meals", [])):
                 return result
         return None
 
@@ -580,7 +624,7 @@ class MealsService:
         if not week_plan:
             raise MealNotFoundError(week_plan_id)
         if week_plan.user_id != user_id:
-            raise ValueError("Access denied to this week plan")
+            raise PermissionError("Access denied to this week plan")
 
         # Validate target day/slot
         try:
@@ -680,8 +724,9 @@ class MealsService:
             "meals": meals,
         }
 
-
-    def list_week_plans_for_month(self, user_id: int, year: int, month: int) -> list[dict]:
+    def list_week_plans_for_month(
+        self, user_id: int, year: int, month: int
+    ) -> list[dict]:
         """Return all week plans whose ISO week overlaps with the given month.
 
         Each entry includes a ``week_start`` (the Monday of that week as an ISO
@@ -689,6 +734,7 @@ class MealsService:
         plus a lightweight meal summary (title, slot, day_of_week, status).
         """
         from calendar import monthrange
+
         _, days_in_month = monthrange(year, month)
         month_start = date(year, month, 1)
         month_end = date(year, month, days_in_month)
@@ -700,25 +746,16 @@ class MealsService:
         stmt = (
             select(WeekPlan)
             .where(WeekPlan.user_id == user_id)
-            .where(WeekPlan.created_at >= range_start.isoformat())
-            .where(WeekPlan.created_at <= range_end.isoformat())
-            .order_by(WeekPlan.created_at)
+            .where(WeekPlan.week_start >= range_start.isoformat())
+            .where(WeekPlan.week_start <= range_end.isoformat())
+            .order_by(WeekPlan.week_start)
         )
         week_plans = list(self.session.exec(stmt).all())
 
         result: list[dict] = []
         for wp in week_plans:
-            created_date: date = (
-                wp.created_at.date() if wp.created_at else date.today()
-            )
-            # Monday of the week containing created_at (ISO week, Monday = 0)
-            week_start = created_date - timedelta(days=created_date.weekday())
-
             # Lightweight meal list — title + position only, no recipe blobs
-            wpm_stmt = (
-                select(WeekPlanMeal)
-                .where(WeekPlanMeal.week_plan_id == wp.id)
-            )
+            wpm_stmt = select(WeekPlanMeal).where(WeekPlanMeal.week_plan_id == wp.id)
             wp_meals = list(self.session.exec(wpm_stmt).all())
             meals: list[dict] = []
             for wpm in wp_meals:
@@ -733,52 +770,69 @@ class MealsService:
                     if hasattr(wpm.day_of_week, "value")
                     else str(wpm.day_of_week)
                 )
-                meals.append({
-                    "id": meal.id,
-                    "title": meal.title,
-                    "status": meal.status,
-                    "cuisine_type": meal.cuisine_type,
-                    "is_leftover": meal.is_leftover,
-                    "day_of_week": day_str,
-                    "slot": slot_str,
-                    "meal_type": slot_str,
-                })
+                meals.append(
+                    {
+                        "id": meal.id,
+                        "title": meal.title,
+                        "status": meal.status,
+                        "cuisine_type": meal.cuisine_type,
+                        "is_leftover": meal.is_leftover,
+                        "day_of_week": day_str,
+                        "slot": slot_str,
+                        "meal_type": slot_str,
+                    }
+                )
 
-            result.append({
-                "id": wp.id,
-                "name": wp.name,
-                "created_at": wp.created_at.isoformat() if wp.created_at else None,
-                "week_start": week_start.isoformat(),
-                "meals": meals,
-            })
+            result.append(
+                {
+                    "id": wp.id,
+                    "name": wp.name,
+                    "created_at": wp.created_at.isoformat() if wp.created_at else None,
+                    "week_start": (wp.week_start or date.today()).isoformat(),
+                    "meals": meals,
+                }
+            )
 
         return result
-
 
     def list_all_week_plans(self, user_id: int) -> list[dict]:
         """Return all week plans for the user, ordered newest first.
 
         Lightweight — returns id, name, created_at, and week_start only.
         Used by the AI Planner week-picker dropdown.
+
+        Only returns plans that have at least one saved meal (approved/processing/completed).
+        Plans with zero saved meals are considered cache-only and filtered out.
         """
+        exists_subquery = (
+            select(1)
+            .where(
+                (Meal.user_id == user_id)
+                & (Meal.week_plan_id == WeekPlan.id)
+                & Meal.status.in_(
+                    [STATUS_APPROVED, STATUS_PROCESSING, STATUS_COMPLETED]
+                )  # type: ignore[arg-type]
+            )
+            .exists()
+        )
+
         stmt = (
             select(WeekPlan)
             .where(WeekPlan.user_id == user_id)
+            .where(exists_subquery)
             .order_by(WeekPlan.created_at.desc())  # type: ignore[attr-defined]
         )
         week_plans = list(self.session.exec(stmt).all())
         result: list[dict] = []
         for wp in week_plans:
-            created_date: date = (
-                wp.created_at.date() if wp.created_at else date.today()
+            result.append(
+                {
+                    "id": wp.id,
+                    "name": wp.name,
+                    "created_at": wp.created_at.isoformat() if wp.created_at else None,
+                    "week_start": (wp.week_start or date.today()).isoformat(),
+                }
             )
-            week_start = created_date - timedelta(days=created_date.weekday())
-            result.append({
-                "id": wp.id,
-                "name": wp.name,
-                "created_at": wp.created_at.isoformat() if wp.created_at else None,
-                "week_start": week_start.isoformat(),
-            })
         return result
 
 

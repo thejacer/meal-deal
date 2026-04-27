@@ -13,6 +13,7 @@ import { PlanModifierResponse } from '../types/Meal';
 import { aiPlannerService } from '../api/aiPlanner';
 import {
   DraftMealInfo, GeneratedMealWithStatus, MealStatus, TaskStatusResponse,
+  CachedWeekEntry, CachedWeeksStack,
 } from '../types/AIPlanner';
 
 // ─── localStorage keys ────────────────────────────────────────────────────────
@@ -21,6 +22,46 @@ const LS_COMPLETED   = 'meal_planner_completed';
 const LS_TASK_ID     = 'pending_gen_task_id';
 const LS_PREFERENCES = 'meal_planner_prefs';
 const LS_MODIFIERS   = 'meal_planner_modifiers';
+const LS_CACHED_WEEKS = 'meal_planner_cached_weeks';
+
+// ─── cached weeks stack helpers (last 3 unapproved week plans) ────────────────
+function getCachedWeeks(): CachedWeeksStack {
+  try {
+    const raw = localStorage.getItem(LS_CACHED_WEEKS);
+    if (!raw) return { weeks: [] };
+    return JSON.parse(raw) as CachedWeeksStack;
+  } catch {
+    return { weeks: [] };
+  }
+}
+
+function addToCachedWeeks(cachedMeals: CachedWeekEntry['cached_meals']): void {
+  const stack = getCachedWeeks();
+  const newEntry: CachedWeekEntry = {
+    timestamp: new Date().toISOString(),
+    cached_meals: cachedMeals,
+  };
+  // Add to beginning, keep only last 3 weeks
+  const MAX_CACHED_WEEKS = 3;
+  stack.weeks.unshift(newEntry);
+  if (stack.weeks.length > MAX_CACHED_WEEKS) {
+    stack.weeks = stack.weeks.slice(0, MAX_CACHED_WEEKS);
+  }
+  try {
+    localStorage.setItem(LS_CACHED_WEEKS, JSON.stringify(stack));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+function getLatestCachedWeeks(): CachedWeekEntry['cached_meals'] | null {
+  const stack = getCachedWeeks();
+  return stack.weeks.length > 0 ? stack.weeks[0].cached_meals : null;
+}
+
+function clearCachedWeeks(): void {
+  localStorage.removeItem(LS_CACHED_WEEKS);
+}
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 function readLS<T>(key: string): T | null {
@@ -165,12 +206,24 @@ export function AIMealPlannerPage() {
   // Generation error (e.g. background task failed on return)
   const [generationError, setGenerationError] = useState<string | null>(null);
 
+  // First-visit AI welcome — shown once per new account
+  const [showFirstLoginWelcome, setShowFirstLoginWelcome] = useState(() => {
+    try { return localStorage.getItem('mealdeal_first_login') === null; } catch { return false; }
+  });
+
   // Polling abort ref — lets us cancel if the user navigates away
   const abortRef = useRef(false);
 
   // ── Persist preferences and modifiers to localStorage (survives reload) ────
   useEffect(() => { writeLS(LS_PREFERENCES, preferences); }, [preferences]);
   useEffect(() => { writeLS(LS_MODIFIERS, selectedModifiers); }, [selectedModifiers]);
+
+  // First-login welcome: dismiss automatically after 12s and mark localStorage so it never shows again
+  useEffect(() => {
+    if (!showFirstLoginWelcome) return;
+    const timer = setTimeout(() => setShowFirstLoginWelcome(false), 12000);
+    return () => clearTimeout(timer);
+  }, [showFirstLoginWelcome]);
 
   // ── On mount: load week plan (specific from calendar nav, or current) ──────
   useEffect(() => {
@@ -216,10 +269,12 @@ export function AIMealPlannerPage() {
           // No plan for this week — clear view, show the week's empty state
           setGeneratedPlan(null);
           setWeekPlanId(null);
+          setCompletedMeals({});
         }
       }).catch(() => {});
-    } else {
+} else {
       aiPlannerService.getCurrentWeekPlan().then(result => {
+        let hasDbPlan = false;
         // Backend only returns a plan if ≥1 meal is completed — safe to display directly
         if (result.week_plan && result.meals.length > 0) {
           setWeekPlanId(result.week_plan.id);
@@ -230,8 +285,51 @@ export function AIMealPlannerPage() {
             if (m.status === 'completed') completed[m.id] = m;
           });
           setCompletedMeals(completed);
+          hasDbPlan = true;
         }
-      }).catch(() => { /* No plan yet — that's fine */ });
+        
+        // If no DB plan, fallback to localStorage cache stack
+        if (!hasDbPlan) {
+          const cachedMeals = getLatestCachedWeeks();
+          if (cachedMeals) {
+            const syntheticMeals: DraftMealInfo[] = cachedMeals.map((m, idx) => ({
+              id: -(idx + 1),  // negative IDs for uncommitted state
+              user_id: 0,
+              title: m.title,
+              meal_type: m.slot as 'lunch' | 'dinner',
+              status: m.status as MealStatus,
+              day_of_week: m.day_of_week,
+              cuisine_type: m.cuisine_type,
+              is_leftover: m.is_leftover,
+              created_at: new Date().toISOString(),
+            }));
+            const dayView = aiPlannerService.transformDraftMealsToDayView(syntheticMeals);
+            setGeneratedPlan(dayView);
+          }
+        }
+      }).catch(() => {
+        // API error — still try cache as fallback
+        const cachedMeals = getLatestCachedWeeks();
+        if (cachedMeals) {
+          const syntheticMeals: DraftMealInfo[] = cachedMeals.map((m, idx) => ({
+            id: -(idx + 1),
+            user_id: 0,
+            title: m.title,
+            meal_type: m.slot as 'lunch' | 'dinner',
+            status: m.status as MealStatus,
+            day_of_week: m.day_of_week,
+            cuisine_type: m.cuisine_type,
+            is_leftover: m.is_leftover,
+            created_at: new Date().toISOString(),
+          }));
+          const dayView = aiPlannerService.transformDraftMealsToDayView(syntheticMeals);
+          setGeneratedPlan(dayView);
+        } else {
+          setGeneratedPlan(null);
+          setWeekPlanId(null);
+          setCompletedMeals({});
+        }
+      });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingWeekPlanId]);
@@ -241,6 +339,9 @@ export function AIMealPlannerPage() {
   // DB records.  The real IDs are assigned on first approval (commit-and-approve).
   const parseTitlesIntoDayView = (rawResponse: string, taskId: number) => {
     try {
+      // Clear old cache when a fresh generation completes
+      clearCachedWeeks();
+      
       const data = JSON.parse(rawResponse) as {
         slots: Array<{
           day: string; slot: string; title: string;
@@ -345,6 +446,87 @@ export function AIMealPlannerPage() {
 
   useEffect(() => { refreshWeekPlansList(); }, [refreshWeekPlansList]);
 
+  // ── Re-resolve current-week plan after key state transitions.
+  // When pendingTaskId goes null, the MCP approval chain finished and a meal may now be "completed".
+  // The mount effect (Path C) calls getCurrentWeekPlan() once — if it ran before that transition
+  // completed, we might still show the empty state. This effect re-reads from DB on transitions.
+  const lastLoadedPlanIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (pendingTaskId !== null) return;
+
+    const displayWeekStartIso = isoDate(displayedWeekStart);
+
+    // If a week plan for this exact week was just added to the list, load it immediately
+    const newlyAvailable = weekPlansList.find(p => p.week_start === displayWeekStartIso);
+    if (newlyAvailable && newlyAvailable.id.toString() !== lastLoadedPlanIdRef.current) {
+      lastLoadedPlanIdRef.current = newlyAvailable.id.toString();
+
+      aiPlannerService.getWeekPlanWithMeals(newlyAvailable.id).then(data => {
+        if (data.meals?.length > 0) {
+          setWeekPlanId(data.id);
+          const dayView = aiPlannerService.transformDraftMealsToDayView(data.meals);
+          setGeneratedPlan(dayView);
+          // Restore completedMeals from the plan's meal statuses
+          const completed: Record<number, GeneratedMealWithStatus> = {};
+          (data.meals as GeneratedMealWithStatus[]).forEach(m => {
+            if (m.status === 'completed') completed[m.id] = m;
+          });
+          setCompletedMeals(completed);
+        } else {
+          setGeneratedPlan(null);
+          lastLoadedPlanIdRef.current = null;
+        }
+      }).catch(() => {
+        lastLoadedPlanIdRef.current = null;
+      });
+
+      return;
+    }
+
+    // If the plan we loaded at mount is no longer in the list (or was never loaded),
+    // check if a new current-week plan exists on the server.
+    const ourWeekIsInList = weekPlansList.some(p => {
+      if (!(p.id === weekPlanId)) return false;
+      return p.week_start === displayWeekStartIso || p.id.toString() === lastLoadedPlanIdRef.current;
+    });
+
+    if (!ourWeekIsInList) {
+      const loadedPlanStr = lastLoadedPlanIdRef.current ?? '__none__';
+      aiPlannerService.getCurrentWeekPlan().then(result => {
+        let newPlanStr: string;
+        if (result.week_plan && result.meals.length > 0) {
+          // Only load if it's actually for the currently displayed week
+          if (result.week_plan.week_start === displayWeekStartIso) {
+            newPlanStr = String(result.week_plan.id);
+            if (newPlanStr !== loadedPlanStr) {
+              setWeekPlanId(result.week_plan.id);
+              const dayView = aiPlannerService.transformDraftMealsToDayView(result.meals);
+              setGeneratedPlan(dayView);
+              const completed: Record<number, GeneratedMealWithStatus> = {};
+              (result.meals as GeneratedMealWithStatus[]).forEach(m => {
+                if (m.status === 'completed') completed[m.id] = m;
+              });
+              setCompletedMeals(completed);
+            }
+            lastLoadedPlanIdRef.current = newPlanStr;
+          } else {
+            // Plan exists but for a different week — clear state
+            setGeneratedPlan(null);
+            setWeekPlanId(null);
+            setCompletedMeals({});
+            lastLoadedPlanIdRef.current = '__none__';
+          }
+        } else {
+          lastLoadedPlanIdRef.current = '__none__';
+        }
+      }).catch(() => {
+        lastLoadedPlanIdRef.current = '__none__';
+      });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTaskId, weekPlansList, displayedWeekStart]);
+
   const handleSwitchWeekPlan = async (planId: number) => {
     if (planId === weekPlanId) return;
     setIsSwitchingWeek(true);
@@ -408,6 +590,7 @@ export function AIMealPlannerPage() {
     setIsGenerating(true);
     setShowSuccess(false);
     setCompletedMeals({});
+    setApprovingMeals({});
     setShareLink(null);
     setGenerationError(null);
     setGeneratedPlan(null);
@@ -515,12 +698,13 @@ export function AIMealPlannerPage() {
 
       setApprovingMeals(prev => ({ ...prev, [mealId]: true }));
       try {
-        const result = await aiPlannerService.commitAndApprove({
-          task_id: pendingTaskId,
-          day_of_week: targetDay,
-          slot: targetSlot,
-          use_mcp_search: true,
-        });
+         const result = await aiPlannerService.commitAndApprove({
+           task_id: pendingTaskId,
+           day_of_week: targetDay,
+           slot: targetSlot,
+           use_mcp_search: true,
+           week_start: isoDate(displayedWeekStart),
+         });
 
         // Replace synthetic plan with real DB-backed plan
         const realMeals: DraftMealInfo[] = result.meals.map((m: DraftMealInfo) => ({
@@ -618,9 +802,22 @@ export function AIMealPlannerPage() {
 
       updateStatus('completed');
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Unknown error';
-      alert(`Failed to approve meal: ${msg}`);
-      updateStatus('draft');
+      const axiosErr = error as { response?: { status?: number; data?: { detail?: string } } };
+      // A parallel batch approval may have already handled this meal.
+      if (axiosErr?.response?.status === 400 && axiosErr.response.data?.detail) {
+        const detail = axiosErr.response.data.detail as string;
+        if (detail.includes('Cannot queue approval') || detail.includes('already being') || detail.includes('idempotent')) {
+          // Another parallel call already handled this meal — refetch and update UI.
+          updateStatus('completed');
+        } else {
+          alert(`Failed to approve meal: ${detail}`);
+          updateStatus('draft');
+        }
+      } else {
+        const msg = error instanceof Error ? error.message : 'Unknown error';
+        alert(`Failed to approve meal: ${msg}`);
+        updateStatus('draft');
+      }
     } finally {
       setApprovingMeals(prev => ({ ...prev, [mealId]: false }));
     }
@@ -638,23 +835,36 @@ export function AIMealPlannerPage() {
   };
 
   const handleUnapproveMeal = async (mealId: number) => {
-    await aiPlannerService.unapproveMeal(mealId);
+    const result = await aiPlannerService.unapproveMeal(mealId);
+    
     setCompletedMeals(prev => {
       const next = { ...prev };
       delete next[mealId];
       return next;
     });
-    setGeneratedPlan(prev => {
-      if (!prev) return prev;
-      const next = { ...prev };
-      Object.keys(next).forEach(day =>
-        Object.keys(next[day]).forEach(slot => {
-          if (next[day][slot].id === mealId)
-            next[day][slot] = { ...next[day][slot], status: 'draft' };
-        })
-      );
-      return next;
-    });
+    
+    if (result.plan_deleted && result.cached_meals) {
+      // Store in localStorage stack for persistence across reloads
+      addToCachedWeeks(result.cached_meals);
+      
+      // Clear the planned week state
+      setWeekPlanId(null);
+      setGeneratedPlan(null);
+      setCompletedMeals({});
+    } else if (result.meal) {
+      // Normal unapprove - update just this meal
+      setGeneratedPlan(prev => {
+        if (!prev) return prev;
+        const next = { ...prev };
+        Object.keys(next).forEach(day =>
+          Object.keys(next[day]).forEach(slot => {
+            if (next[day][slot].id === mealId)
+              next[day][slot] = { ...next[day][slot], status: 'draft' };
+          })
+        );
+        return next;
+      });
+    }
   };
 
   const handleShare = async () => {
@@ -711,12 +921,26 @@ export function AIMealPlannerPage() {
                   remaining.push(meal.id);
               })
             );
-            // Kick off approvals asynchronously — we can't await inside a setState updater
-            Promise.all(remaining.map(id => handleApproveMeal(id))).then(() => resolve());
+            // Dedupe and kick off approvals — unique IDs prevent duplicate queue requests
+            const uniqueRemaining = [...new Set(remaining)];
+            Promise.all(uniqueRemaining.map(id => handleApproveMeal(id))).then(() => resolve());
             return current;
           });
         }, 100);
       });
+      
+      // Refetch the plan from DB so statuses reflect actual state (not stale "approved" snapshots)
+      if (weekPlanId) {
+        try {
+          const freshData = await aiPlannerService.getWeekPlanWithMeals(weekPlanId);
+          setGeneratedPlan(aiPlannerService.transformDraftMealsToDayView(freshData.meals));
+          const completed: Record<number, GeneratedMealWithStatus> = {};
+          (freshData.meals as GeneratedMealWithStatus[]).forEach(m => {
+            if (m.status === 'completed') completed[m.id] = m;
+          });
+          setCompletedMeals(completed);
+        } catch { /* not critical — UI will self-correct on next load */ }
+      }
       return;
     }
 
@@ -728,7 +952,21 @@ export function AIMealPlannerPage() {
           draftIds.push(meal.id);
       })
     );
-    await Promise.all(draftIds.map(id => handleApproveMeal(id)));
+    const uniqueDrafts = [...new Set(draftIds)];
+    await Promise.all(uniqueDrafts.map(id => handleApproveMeal(id)));
+
+    // Refetch the plan from DB so statuses reflect actual state (not stale "approved" snapshots)
+    if (weekPlanId) {
+      try {
+        const freshData = await aiPlannerService.getWeekPlanWithMeals(weekPlanId);
+        setGeneratedPlan(aiPlannerService.transformDraftMealsToDayView(freshData.meals));
+        const completed: Record<number, GeneratedMealWithStatus> = {};
+        (freshData.meals as GeneratedMealWithStatus[]).forEach(m => {
+          if (m.status === 'completed') completed[m.id] = m;
+        });
+        setCompletedMeals(completed);
+      } catch { /* not critical — UI will self-correct on next load */ }
+    }
   };
 
   const totalMeals = generatedPlan
@@ -748,11 +986,33 @@ export function AIMealPlannerPage() {
             AI Meal Planner
           </h1>
           <p className="text-sm text-gray-600 mt-1">
-            AI plans your week — approve meals to get full recipes &amp; shopping list
-          </p>
-        </div>
+             AI plans your week — approve meals to get full recipes &amp; shopping list
+           </p>
+         </div>
 
-        <div className="grid lg:grid-cols-3 gap-6">
+         {/* First-login welcome */}
+         {showFirstLoginWelcome && (
+           <div onClick={() => setShowFirstLoginWelcome(false)} className="mb-6 p-4 bg-gradient-to-r from-green-50 to-emerald-50 rounded-xl border border-green-200 flex items-start justify-between gap-4 cursor-pointer">
+             <div className="flex items-start gap-3 min-w-0">
+               <CheckCircle className="w-5 h-5 text-green-600 shrink-0 mt-0.5" />
+               <div>
+                 <p className="text-sm font-semibold text-green-800">Welcome to Meal Deal!</p>
+                 <p className="text-xs text-green-700 mt-1">
+                   Your AI is pre-configured by default: <strong>Llama.cpp</strong> at{' '}
+                   <code className="bg-white/80 px-1.5 py-0.5 rounded font-mono text-[11px]">
+                     192.168.1.198:8085
+                   </code>{' '}
+                   with <strong>MCP Brave search</strong> enabled for real recipe grounding.
+                 </p>
+                 <p className="text-xs text-green-600 mt-1">
+                   Visit <strong>AI Settings</strong> anytime to customize your provider, model, or connection URL.
+                 </p>
+               </div>
+             </div>
+           </div>
+         )}
+
+         <div className="grid lg:grid-cols-3 gap-6">
           {/* ── Preferences panel ── */}
           <div className="bg-white rounded-lg shadow p-6 lg:col-span-1">
             <h2 className="text-lg font-semibold mb-4 flex items-center gap-2">
@@ -871,18 +1131,16 @@ export function AIMealPlannerPage() {
             </div>
           </div>
 
-          {/* ── Calendar panel ── */}
-          <div className="bg-white rounded-lg shadow p-6 lg:col-span-2">
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-3 min-w-0">
-                <h2 className="text-lg font-semibold flex items-center gap-2 flex-shrink-0">
-                  <Calendar className="w-5 h-5 text-pink-600" />
-                  Your Weekly Plan
-                </h2>
-                {isSwitchingWeek && <Loader2 className="w-4 h-4 animate-spin text-gray-400 flex-shrink-0" />}
-              </div>
+         {/* ── Calendar panel ── */}
+           <div className="bg-white rounded-lg shadow p-6 lg:col-span-2 min-h-[400px] flex flex-col">
+         <div className="flex items-center justify-between gap-3 mb-4">
+              <h2 className="text-lg font-semibold flex items-center gap-2 min-w-0 max-w-[50%]">
+                <Calendar className="w-5 h-5 text-pink-600 shrink-0" />
+                Your Weekly Plan
+                {isSwitchingWeek && <Loader2 className="w-4 h-4 animate-spin text-gray-400 shrink-0" />}
+              </h2>
               {generatedPlan && (
-                <div className="flex gap-2">
+                 <div className="ml-auto flex justify-end gap-2 flex-wrap">
                   <Button
                     variant="secondary"
                     size="sm"
@@ -926,17 +1184,20 @@ export function AIMealPlannerPage() {
             </div>
 
             {generationError && (
-              <div className="mb-4 bg-red-50 border-l-4 border-red-500 p-3 rounded flex items-start gap-2">
-                <X className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
-                <p className="text-sm text-red-700 flex-1">{generationError}</p>
-                <button onClick={() => setGenerationError(null)} className="flex-shrink-0 text-red-400 hover:text-red-600">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            )}
+               <div className="mb-4 bg-red-50 border-l-4 border-red-500 p-3 rounded flex items-start gap-2">
+                 <X className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+                 <p className="text-sm text-red-700 flex-1">{generationError}</p>
+                 <button onClick={() => setGenerationError(null)} className="flex-shrink-0 text-red-400 hover:text-red-600">
+                   <X className="w-4 h-4" />
+                 </button>
+               </div>
+             )}
 
-            {generatedPlan ? (
-              <>
+            {/* Scrollable content */}
+            <div className="flex-1 overflow-y-auto -mx-6 px-6 min-h-0">
+              {generatedPlan ? (
+                <>
+
                 {showSuccess && (
                   <div className="mb-4 bg-green-50 border-l-4 border-green-500 p-3 rounded flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-green-600 flex-shrink-0" />
@@ -1010,10 +1271,11 @@ export function AIMealPlannerPage() {
                     Check for Completed Generation
                   </Button>
                 )}
-              </div>
+            </div>
             )}
-          </div>
-        </div>
+            </div>
+           </div>
+         </div>
 
         {/* Tips */}
         <div className="mt-6 bg-blue-50 border border-blue-200 rounded-lg p-4">

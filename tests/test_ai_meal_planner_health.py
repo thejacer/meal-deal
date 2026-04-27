@@ -102,7 +102,7 @@ class TestHealthCheckEndpoint:
         # Step 2: Update AI config with correct API key (using defaults)
         config_data = {
             "preferred_provider": AIProvider.LLAMACPP.value,
-            "llama_cpp_url": "http://192.168.1.198:8080",
+            "llama_cpp_url": "http://192.168.1.198:8085",
             "llama_cpp_api_key": "key",  # Correct API key (though server doesn't validate)
             "llama_cpp_model": "Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00003.gguf",
         }
@@ -144,7 +144,7 @@ class TestHealthCheckEndpoint:
         # Step 2: Update AI config with WRONG API key
         config_data = {
             "preferred_provider": AIProvider.LLAMACPP.value,
-            "llama_cpp_url": "http://192.168.1.198:8080",
+            "llama_cpp_url": "http://192.168.1.198:8085",
             "llama_cpp_api_key": "wrongkey",  # WRONG API key
             "llama_cpp_model": "Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00003.gguf",
         }

@@ -1,12 +1,16 @@
 """Refresh token flow tests for Meal Deal authentication."""
 
-import pytest
+import hashlib
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from jose import jwt as jose_jwt
-from sqlmodel import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlmodel import Session
+
+# Ensure all models are imported so their tables are registered
+import app.models.user  # noqa: F401
+import app.models.token  # noqa: F401
 
 
 class TestTokenService:
@@ -14,22 +18,11 @@ class TestTokenService:
 
     @pytest.fixture
     def test_db(self):
-        """Create an in-memory SQLite database for testing."""
-        from sqlmodel import SQLModel
+        """Use the shared PostgreSQL engine (created in root conftest)."""
+        import app.core.db as db_module
 
-        # Ensure all models are imported so their tables are registered
-        import app.models.user  # noqa: F401
-        import app.models.token  # noqa: F401
-
-        # StaticPool ensures all connections share the same in-memory DB
-        engine = create_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-            echo=False,
-        )
-        SQLModel.metadata.create_all(engine)
-        return engine
+        db_module.engine  # ensure engine is initialized (from _patch_app_db)
+        return db_module.engine
 
     @pytest.fixture
     def token_service(self, test_db):
@@ -41,13 +34,18 @@ class TestTokenService:
         SessionLocal = sessionmaker(bind=test_db, class_=SQLModelSession)
         db_session = SessionLocal()
 
-        # Create test user
-        test_user = User(id=123, email="test@example.com", hashed_password="dummy_hash")
-        db_session.add(test_user)
-        db_session.commit()
+        # Create test user (only if not already present from fixture truncation)
+        test_user = db_session.get(User, 123)
+        if not test_user:
+            test_user = User(
+                id=123, email="test@example.com", hashed_password="dummy_hash"
+            )
+            db_session.add(test_user)
+            db_session.commit()
 
         service = TokenService(db_session)
         yield service
+        # Session will be rolled back by _clean_db_between_tests truncate
         db_session.close()
 
     def test_create_refresh_token(self, token_service):
@@ -62,8 +60,7 @@ class TestTokenService:
         # Check database record was created
         assert db_record is not None
         assert db_record.user_id == user_id
-        assert db_record.revoked == False
-        # SQLite returns naive datetimes; compare without timezone
+        assert db_record.revoked is False
         expires = (
             db_record.expires_at.replace(tzinfo=None)
             if db_record.expires_at.tzinfo
@@ -158,7 +155,6 @@ class TestRefreshTokenModel:
     def test_model_creation(self):
         """Test that model can be instantiated correctly."""
         from app.models.token import RefreshToken
-        from datetime import datetime, timezone
 
         token = RefreshToken(
             user_id=1,
@@ -168,7 +164,7 @@ class TestRefreshTokenModel:
         )
 
         assert token.user_id == 1
-        assert token.revoked == False
+        assert token.revoked is False
         assert token.jti == "unique_token_id"
 
 
@@ -177,29 +173,22 @@ class TestAuthRoutesRefresh:
 
     @pytest.fixture
     def test_db(self):
-        """In-memory SQLite DB for route-level tests."""
-        from sqlmodel import SQLModel
-        import app.models.user  # noqa: F401
-        import app.models.token  # noqa: F401
+        """Use the shared PostgreSQL engine (created in root conftest)."""
+        import app.core.db as db_module
 
-        engine = create_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        SQLModel.metadata.create_all(engine)
-        return engine
+        return db_module.engine
 
     @pytest.fixture
     def client(self, test_db):
-        """Test client with in-memory DB wired in."""
+        """Test client with shared DB wired in."""
         from fastapi.testclient import TestClient
-        from sqlmodel import Session
         from sqlalchemy.orm import sessionmaker
+        from sqlmodel import Session as SQLModelSession
+
         from app.main import app
         from app.api.routes import auth as auth_module
 
-        SessionFactory = sessionmaker(bind=test_db, class_=Session)
+        SessionFactory = sessionmaker(bind=test_db, class_=SQLModelSession)
 
         def override_get_session():
             session = SessionFactory()
@@ -244,22 +233,15 @@ class TestRefreshTokenExpiration:
 
     @pytest.fixture
     def expired_token_service(self):
-        """Create service with pre-expired token."""
-        from datetime import timedelta
-        from sqlmodel import Session as SQLModelSession, create_engine, SQLModel
-        from sqlalchemy.orm import sessionmaker
+        """Create service with pre-expired token using shared engine."""
         from app.models.token import RefreshToken
         from app.models.user import User
         from app.services.token_service import TokenService
+        from sqlmodel import Session as SQLModelSession
 
-        engine = create_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        SQLModel.metadata.create_all(bind=engine)
+        import app.core.db as db_module
 
-        SessionLocal = sessionmaker(bind=engine, class_=SQLModelSession)
+        SessionLocal = sessionmaker(bind=db_module.engine, class_=SQLModelSession)
         db_session = SessionLocal()
 
         # Create user and expired token
@@ -278,14 +260,12 @@ class TestRefreshTokenExpiration:
             algorithm="HS256",
         )
 
-        import hashlib
-
         token_hash = hashlib.sha256(expired_token_jwt.encode()).hexdigest()
 
         expired_db_token = RefreshToken(
             user_id=456,
             token_hash=token_hash,
-            expires_at=datetime.now(timezone.utc) - timedelta(days=1),  # Expired
+            expires_at=datetime.now(timezone.utc) - timedelta(days=1),
             jti="expired_jti",
         )
         db_session.add(expired_db_token)

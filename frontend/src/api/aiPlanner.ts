@@ -4,22 +4,23 @@
 
 import api from './client';
 import {
-   WeeklyPlanGenerateRequest,
-   WeeklyPlanGenerationResult,
-   SingleMealGenerateRequest,
-   GeneratedMeal,
-   GeneratedMealWithStatus,
-   ProviderHealthResponse,
-   WeeklyPlanGenerateTitlesOnlyRequest,
-   TitlesOnlyWeeklyPlanResponse,
-   ApproveMealRequest,
-   ApproveMealResponse,
-   CommitAndApproveRequest,
-   CommitAndApproveResponse,
-   DraftMealInfo,
-   TaskStatusResponse,
-   MasterIngredientsResponse,
-   MealSchedule,
+  WeeklyPlanGenerateRequest,
+  WeeklyPlanGenerationResult,
+  SingleMealGenerateRequest,
+  GeneratedMeal,
+  GeneratedMealWithStatus,
+  ProviderHealthResponse,
+  WeeklyPlanGenerateTitlesOnlyRequest,
+  TitlesOnlyWeeklyPlanResponse,
+  ApproveMealRequest,
+  ApproveMealResponse,
+  CommitAndApproveRequest,
+  CommitAndApproveResponse,
+  DraftMealInfo,
+  TaskStatusResponse,
+  MasterIngredientsResponse,
+  MealSchedule,
+  UnapproveMealResponse,
 } from '../types/AIPlanner';
 
 /**
@@ -218,13 +219,14 @@ export const aiPlannerService = {
       return response.data;
     },
 
-    /**
-     * Reset a completed/approved meal back to draft status so it can be rerolled.
-     */
-    async unapproveMeal(mealId: number): Promise<{ success: boolean; meal: GeneratedMealWithStatus }> {
-      const response = await api.post(`/ai-meal-planner/meals/${mealId}/unapprove`);
-      return response.data;
-    },
+   /**
+* Reset a completed/approved meal back to draft status so it can be rerolled.
+       * If this was the last saved meal in the plan, cascade deletes the entire plan and returns cached meals.
+       */
+      async unapproveMeal(mealId: number): Promise<UnapproveMealResponse> {
+        const response = await api.post(`/ai-meal-planner/meals/${mealId}/unapprove`);
+        return response.data;
+      },
 
     /**
      * List all week plans for the user (newest first).
@@ -239,7 +241,7 @@ export const aiPlannerService = {
      * Get the current (most recent) week plan for the logged-in user.
      * Returns null if no plan exists.
      */
-    async getCurrentWeekPlan(): Promise<{ week_plan: { id: number; name: string; created_at: string } | null; meals: DraftMealInfo[] }> {
+    async getCurrentWeekPlan(): Promise<{ week_plan: { id: number; name: string; week_start?: string; created_at: string } | null; meals: DraftMealInfo[] }> {
       const response = await api.get('/meals/week-plan/current');
       return response.data;
     },
@@ -400,11 +402,17 @@ export const aiPlannerService = {
     },
 
     /**
-     * Get the master ingredients list for all completed meals.
-     * @returns Aggregated ingredients across all approved meals.
+     * Get the master ingredients list for completed meals.
+     * @param week_plan_ids - Optional array of week plan IDs to filter by,
+     *   passed as a comma-separated query parameter.
+     * @returns Aggregated ingredients across approved meals, optionally
+     *   grouped by selected weeks.
      */
-    async getMasterIngredientsList(): Promise<MasterIngredientsResponse> {
-      const response = await api.get<MasterIngredientsResponse>('/meals/ingredients/master-list');
+    async getMasterIngredientsList(week_plan_ids?: number[]): Promise<MasterIngredientsResponse> {
+      const params: Record<string, string> | undefined = week_plan_ids?.length
+        ? { week_plan_ids: week_plan_ids.join(',') }
+        : undefined;
+      const response = await api.get<MasterIngredientsResponse>('/meals/ingredients/master-list', { params });
       return response.data;
     },
 

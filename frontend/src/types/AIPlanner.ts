@@ -139,14 +139,29 @@ export interface DraftMealInfo {
 }
 
 /** Master ingredients list response */
+export interface WeekPlanIngredients {
+  plan_id: number;
+  week_start: string;
+  name?: string;
+  meals: {
+    meal_id: number;
+    meal_title: string;
+    meal_type: string;
+    week_plan_id: number;
+    ingredients: string[];
+  }[];
+}
+
 export interface MasterIngredientsResponse {
   master_list: string[];
   by_meal: {
     meal_id: number;
     meal_title: string;
     meal_type: string;
+    week_plan_id?: number;
     ingredients: string[];
   }[];
+  by_week?: WeekPlanIngredients[];
   total_count: number;
   meal_count: number;
 }
@@ -184,6 +199,7 @@ export interface CommitAndApproveRequest {
   day_of_week: string;
   slot: string;
   use_mcp_search?: boolean;
+  week_start?: string;
 }
 
 /** Response from commit-and-approve — contains all real meal IDs */
@@ -208,4 +224,40 @@ export interface ApproveMealResponse {
   status: string;
   message: string;
   meal?: GeneratedMealWithStatus;  // Only present if synchronous
+}
+
+/** Cache entry for a single week's meals (stored in localStorage) */
+export interface CachedWeekEntry {
+  timestamp: string;           // ISO when this cache was created
+  cached_meals: Array<{
+    title: string;
+    day_of_week: string;
+    slot: 'lunch' | 'dinner';
+    status: MealStatus;
+    cuisine_type?: string;
+    is_leftover: boolean;
+    created_at: string | null;
+  }>;
+}
+
+/** Stack of cached week entries (last 3 unapproved meals generations) */
+export interface CachedWeeksStack {
+  weeks: CachedWeekEntry[];
+  max_size?: number;           // Keep last N weeks (default: 3)
+}
+
+/** Response when a meal is unapproved */
+export interface UnapproveMealResponse {
+  success: boolean;
+  plan_deleted?: boolean;
+  cached_meals?: Array<{
+    title: string;
+    day_of_week: string;
+    slot: 'lunch' | 'dinner';
+    status: MealStatus;
+    cuisine_type?: string;
+    is_leftover: boolean;
+    created_at: string | null;
+  }>;
+  meal?: GeneratedMealWithStatus;
 }

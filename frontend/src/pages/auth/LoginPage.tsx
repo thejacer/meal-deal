@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate, Link, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import Button from '../../components/ui/Button';
 import Input from '../../components/ui/Input';
@@ -42,8 +42,26 @@ export function LoginPage() {
       };
       console.log('[LoginPage] About to navigate to:', from, 'with tokens:', !!storedTokens.access_token);
       
-      // Direct navigation without delay - the context state should already be updated
-      navigate(from, { replace: true });
+      const isFirstLogin = (() => {
+       try { 
+         if (localStorage.getItem('mealdeal_first_login') === null) {
+           localStorage.setItem('mealdeal_first_login', 'false');
+           return true;
+         }
+         return false;
+       } catch { return false; }
+     })();
+     
+     // Delay navigation by one tick so React processes the LOGIN_SUCCESS dispatch first;
+     // without it, AuthProtectedRoute reads isLoggedIn=false and navigates back to /login
+     await new Promise((r) => setTimeout(r, 0));
+     
+     // First-time users land on AI planner to see the welcome splash
+     if (from === '/dashboard' && isFirstLogin) {
+       navigate('/dashboard/ai-planner', { replace: true });
+       return;
+     }
+     navigate(from, { replace: true });
     } catch (err: any) {
       setIsLoading(false);
       const errorMsg = err.message || 'Login failed. Please try again.';
@@ -96,24 +114,13 @@ export function LoginPage() {
             Sign in
           </Button>
 
-          <p className="text-center text-sm text-gray-600">
-            Don't have an account?{' '}
-            <Link to="/register" className="font-medium text-pink-600 hover:text-pink-500">
-              Sign up free
-            </Link>
+          <p className="text-center text-sm text-gray-500">
+            No account yet?{' '}
+            <a href="/register" className="font-medium text-pink-600 hover:text-pink-500">
+              Create one — completely free, no credit card needed
+            </a>
           </p>
         </form>
-
-        {/* Demo credentials help */}
-        <div className="mt-6 p-4 bg-blue-50 rounded-lg border border-blue-200">
-          <p className="text-xs text-blue-800 font-medium mb-1">Demo Account:</p>
-          <code className="text-xs bg-white px-2 py-1 rounded block mb-1">
-            Email: demo@example.com
-          </code>
-          <code className="text-xs bg-white px-2 py-1 rounded">
-            Password: DemoPass123!
-          </code>
-        </div>
       </div>
     </div>
   );

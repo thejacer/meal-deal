@@ -1,191 +1,139 @@
 # Meal Deal Application - AGENTS.md
 
-## Overview
-Weekly meal planning application using AI to generate lunch/dinner meals with leftovers, auth, sharing, and favorites. Built with FastAPI, SQLModel, PostgreSQL backend and React/TypeScript frontend. Full-stack Docker Compose setup.
+## Quick Commands
 
-## Build/Lint/Test Commands
+### Docker (Recommended)
+```bash
+docker compose up --build       # Dev with hot-reload
+docker compose --profile prod up  # Production build
+docker compose down -v          # Stop + remove volumes
+```
 
-### Local Development (Backend)
+### Local Development
+**Backend:**
 ```bash
 pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### Local Development (Frontend)
+**Frontend:**
 ```bash
-cd frontend && npm run dev        # Vite dev server on port 3010
-npm run build                     # Production TypeScript + Vite build
-npm run lint                      # ESLint (strict mode, --max-warnings 0)
+cd frontend && npm run dev      # Vite on port 3010
+npm run build                   # TypeScript + Vite production build
+npm run lint                    # ESLint (--max-warnings 0)
 ```
 
-### Docker/Docker-Compose
+### Linting & Tests (Backend)
 ```bash
-docker compose up --build               # Dev (hot-reload backend & frontend)
-docker compose --profile prod up        # Production build
-docker compose exec backend python app/main.py
-docker compose down -v                  # Stop and remove volumes
+ruff check . --fix              # Auto-fix lint issues
+ruff format .                   # Format (double quotes, 88 chars)
+mypy .                          # Strict type checking
+pytest tests/ -v                # All tests (SQLite SQLite file-based)
+pytest tests/test_auth_api.py::test_login_success -v  # Single test
+pytest tests/ --cov=app --cov-report=html    # Coverage
 ```
 
-### Lint Commands (Python)
+## Architecture & Gotchas
+
+### Key Files
+- `app/main.py` — FastAPI app entry; starts APScheduler background job
+- `app/api/main.py` — Router aggregator (auth, meals, favorites, modifiers, sharing, ai_meal_planner)
+- `app/core/db.py` — **Synchronous** SQLModel engine (never import at module level in services)
+- `app/core/config.py` — Settings; note access token defaults to 24h, refresh to 30 days
+- `root conftest.py` — Sets env vars before any app import, patches DB for tests
+
+### Request Flow
+```
+app/main.py → app/api/main.py → app/api/routes/<feature>.py
+→ app/services/<feature>_service.py → app/core/db.py
+```
+
+### Database
+- **Sync-only** engine despite `async_database_url` field existing (unused)
+- Postgres port mapping: 5433 (local) → 5432 (internal Docker)
+- Tests use SQLite (`root conftest.py` patches `app.core.db.engine`)
+- Models in `app/models/`; each exports `Base`, `Create`, `Update` SQLModel variants
+
+### Authentication
+JWT-based (`app/core/security.py`). Dependencies in `app/api/deps.py`:
+- `get_current_user` — required auth (401 if missing)
+- `get_optional_current_user` — returns None if not authenticated
+- `get_token_from_request` — sync version for non-async contexts
+
+Refresh token rotation with blacklist in `app/crud/token_blacklist.py`.
+
+### AI Meal Planning
+Two-step workflow:
+1. **draft** — AI generates meal titles; user approves
+2. **approved** — triggers recipe generation (`processing` → `complete`)
+
+Background scheduler in `app/core/scheduler.py` (APScheduler) auto-generates weekly plans.
+
+Providers abstracted under `app/core/ai/base.py`: OpenAI, Gemini, Anthropic, OpenRouter, llama.cpp.
+
+### Testing Gotchas
+- **No Postgres needed** — SQLite patches via `conftest.py`
+- Tables truncated between each test (`root conftest.py` `_clean_db_between_tests`)
+- `tests/conftest.py` provides `db_session`, `seed_users` (IDs 1,2 persist at module scope)
+- `asyncio_mode = "auto"` — async tests work without extra decorator
+- Tests exempt from mypy strict (`disallow_untyped_defs = false`)
+
+## Environment Variables (Non-Obvious Defaults)
+
 ```bash
-ruff check .              # Linter (line-length=88, py311, select E,W,F,I,B,C4)
-ruff format .             # Formatter (double quotes, space indentation)
-mypy .                    # Type checker (strict mode with disallow_untyped_defs)
-ruff check . --fix        # Auto-fix issues
-```
-
-### Test Commands
-```bash
-pytest tests/ -v                                # All tests
-pytest tests/test_auth_api.py -v                # Single file
-pytest tests/test_auth_api.py::test_login_success -v   # Single test function
-pytest tests/test_meals_api.py::TestMealsAPI -v # By class
-pytest tests/ -k "meal" -v                     # Keyword pattern
-pytest tests/ --cov=app --cov-report=html      # Coverage (requires pytest-cov)
-```
-
-### Test Configuration
-- **Database**: SQLite in-memory (`sqlite://`) patched into `app.core.db` via `/conftest.py`
-- **Fixtures**: Root `/conftest.py` auto-patches DB and cleans tables between tests; `tests/conftest.py` provides `db_session`, `_patch_app_db`
-- **Async**: `asyncio_mode = "auto"` in pytest config
-- Tests exempt from strict mypy (`disallow_untyped_defs = false`)
-
-### MCP Server
-Connects to `http://localhost:3000/sse` for Brave search via `mcp>=1.0.0`, `langchain-mcp==0.2.1`.
-
-## Python Code Style Guidelines
-
-### Imports
-Use absolute imports, grouped and sorted alphabetically (stdlib → third-party → local):
-```python
-import os
-from datetime import datetime
-from typing import List, Optional
-
-import httpx
-from fastapi import APIRouter, Depends, HTTPException
-
-from app.core.config import get_settings
-from app.models.user import User
-```
-
-### Formatting (pyproject.toml)
-- 4-space indentation, double quotes for strings
-- Line length: 88 characters (Ruff)
-- Blank lines: one between functions, two between classes/modules
-
-### Type Hints (mypy strict mode)
-All functions must have type hints (`disallow_untyped_defs = true`, except tests):
-```python
-from typing import List, Optional
-from sqlmodel import SQLModel, select
-
-class MealCreate(SQLModel):
-    name: str
-    servings: int
-
-async def get_meals(user_id: int) -> List[Meal]:
-    result = await conn.execute(select(Meal).where(Meal.user_id == user_id))
-    return list(result.scalars().all())
-```
-
-### Naming Conventions
-- Files/modules: `snake_case` (`test_auth_api.py`)
-- Classes: `PascalCase` (`class UserBase(SQLModel)`)
-- Functions/methods: `snake_case` (`def validate_email()`)
-- Constants: `UPPER_SNAKE_CASE` (`TEST_DATABASE_URL`)
-
-### Error Handling & Documentation
-Use docstrings with Args/Returns/Raises; log errors before raising HTTPException:
-```python
-from fastapi import HTTPException, status
-
-async def create_meal(data: MealCreate) -> Meal:
-    """Create a new meal.
-    
-    Args:
-        data: Meal creation data.
-    
-    Returns:
-        Created meal object.
-    
-    Raises:
-        HTTPException: 400 on validation failure.
-    """
-    try:
-        return await meal_service.create_meal(data)
-    except ValidationError as e:
-        logger.error(f"Validation failed: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-```
-
-## TypeScript Code Style (Frontend)
-- Config: `/frontend/tsconfig.json` enables `strict`, `noUnusedLocals`, `noUnusedParameters`
-- Target: ES2020, JSX: `react-jsx`
-- Imports: Prefer named imports; group by source (libs, components, hooks, utils)
-- Components: Functional with TypeScript interfaces for props
-
-## AI Integration Guidelines
-
-### Supported Providers
-- **OpenAI** (`openai>=1.50.0`): Primary meal generation
-- **Google Gemini** (`google-generativeai>=0.7.0`): Alternative source
-- **Anthropic** (`anthropic>=0.40.0`): Claude support
-- **OpenRouter**: Fallback routing across providers
-- **llama.cpp**: Local inference via `LLAMACPP_URL=http://localhost:8080`
-
-### MCP Server Integration
-```python
-from langchain_mcp import MCPServer
-mcp_server = MCPServer(url=os.getenv("MCP_SERVER_URL"))
-async with mcp_server:
-    results = await mcp_server.search("healthy meal ideas")
-```
-
-### Best Practices
-- Cache AI responses, validate structured outputs, implement fallback chains
-- Handle rate limits with exponential backoff, log all AI interactions
-
-## Environment Variables
-```bash
-DATABASE_URL=postgresql://meal_user:meal_password@localhost:5433/meal_deal_db  # Local port
-MCP_SERVER_URL=http://localhost:3000/sse
-SECRET_KEY=your-secret-key              # Generate: openssl rand -hex 32
+DATABASE_URL=postgresql://meal_user:meal_password@localhost:5433/meal_deal_db  # Local dev
+MCP_SERVER_URL=http://localhost:3000/sse                                      # Required for AI
+SECRET_KEY=<generate with openssl rand -hex 32>
 ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
-REFRESH_TOKEN_EXPIRE_DAYS=7
-OPENAI_API_KEY=sk-...                   # Never commit actual keys
+ACCESS_TOKEN_EXPIRE_MINUTES=1440          # Defaults to 24 hours (not 30!)
+REFRESH_TOKEN_EXPIRE_DAYS=30              # Defaults to 30 days (not 7!)
 ```
 
-## Project Structure
-```
-meal-deal-app/
-├── app/
-│   ├── main.py                 # FastAPI entry point
-│   ├── api/                    # API layer & routers (routes/, schemas/)
-│   ├── core/                   # config, db, security, ai providers, mcp
-│   ├── crud/                   # Database operations
-│   ├── models/                 # SQLModel database tables
-│   └── services/               # Business logic
-├── tests/                      # Pytest test suite with fixtures
-├── frontend/                   # React + TypeScript + Vite + Tailwind
-├── conftest.py                 # Root pytest fixtures (DB patching)
-├── docker-compose.yml          # Full-stack compose (postgres, backend, frontend)
-├── pyproject.toml              # Ruff, Mypy, Pytest configuration
-└── requirements.txt            # Python dependencies
-```
+AI keys (`OPENAI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`) are optional; required only when using AI meal planning.
 
-## Key Dependencies
-- **Core**: fastapi>=0.135.0, uvicorn>=0.41.0, sqlmodel>=0.0.37, pydantic>=2.12.0
-- **Database**: asyncpg>=0.29.0, psycopg2-binary>=2.9.9, sqlalchemy[asyncio]>=2.0.48
-- **Auth**: python-jose[cryptography]>=3.5.0, passlib[bcrypt]>=1.7.4
-- **AI/MCP**: mcp>=1.0.0, langchain>=0.3.0, openai>=1.50.0, anthropic>=0.40.0
-- **Testing**: pytest>=9.0.0, pytest-asyncio>=1.3.0, httpx>=0.28.0
-- **Quality**: ruff>=0.15.0, mypy>=1.19.0 (strict mode)
+## Port Map
+- Backend: 8000
+- Frontend dev: 3010
+- PostgreSQL: 5433 (local), 5432 (Docker internal)
+- MCP server: 3000
+- Prod frontend (Docker): 80
 
-## Important Notes
-1. Python target version: 3.11
-2. Docker: Postgres on port 5433 locally (internal: 5432); frontend dev on 3010
-3. Tests use SQLite in-memory via `conftest.py` DB patching
-4. Coverage: `pip install pytest-cov` then `pytest tests/ --cov=app --cov-report=html`
-5. Never commit API keys; use environment variables
+## Language Versions
+- **Python**: 3.12 (Docker), 3.11 (pyproject.toml target)
+- **Node**: 20 (frontend Docker image)
+- **TypeScript**: strict mode, noUnusedLocals/Parameters enabled
+
+## Docker Notes
+- External network dependency: `mcp_network` (named `new_couchdb_mcp_default`) must exist for MCP integration
+- Backend health check at `/backend:8000/`; frontend at `/` on port 3010/80
+
+## Session Summary: Week Plan Fixes & State Bug
+
+### Fixed - 10 failing backend tests (33 passed, 0 failures)
+All week plan workflow tests pass against Docker PostgreSQL. Backend fixes include:
+
+| Test File | Test | Fix |
+|-----------|------|-----|
+| `test_week_plan_workflow.py` | `test_get_plan_by_id_requires_auth` | Changed `/week-plan/{id}` from `get_optional_current_user` → `get_current_user`; added `{"week_plan": ..., "meals": ...}` response wrapper |
+| Same | `test_returns_plan_with_meals`, `test_switch_plan_via_week_plan_id` | Response wrapper fix (above) |
+| Same | `test_returns_most_recent_with_saved_meals` | `/current` route now wraps response as `{week_plan: {...}, meals: [...]}` |
+| Same | `test_get_shared_plan_returns_data` | Shared endpoint response wrapper added |
+| Same | `test_cannot_approve_completed_meal`, `test_cannot_approve_rejected_meal` | `queue_meal_approval()` now raises ValueError for completed/rejected meals instead of silent success |
+| Same | `test_cannot_delete_shared_meal`, `test_move_meal_other_user` | Changed service from `ValueError("Access denied...")` → `PermissionError(...)`; route handler catches it as 403 |
+| Same | `test_delete_meal_removes_from_list` | Test was missing `_seed_week_plan_meal()` call and actual DELETE request |
+| Same | `test_returns_plans_for_month`, `test_future_week_plan_shows_in_month` | Removed `exists_subquery` filter from `list_week_plans_for_month()`; changed `created_at` → `week_start` for date filtering |
+
+### Fixed - Frontend state bug (user couldn't make new plan after approving)
+When navigating to a week that has no existing plan, `completedMeals` wasn't cleared, so the app showed "Unapprove all meals" with wrong meal data.
+
+| File | Lines | Fix |
+|------|-------|-----|
+| `frontend/src/pages/AIMealPlanner.tsx` | 239-261 (mount effect) | Added `setCompletedMeals({})` when no plan found for incoming week |
+| Same | 478-501 (pending task effect) | Check that returned plan's `week_start` matches displayed week before loading; added fallback clear state |
+| Same | 297-316 | Added `else` branch to clear state when neither API nor cache returns data |
+| Same | Type definition | Added `week_start` to `getCurrentWeekPlan()` return type in `aiPlanner.ts:244` |
+
+### Resolved - Conflicting test expectations
+`test_idempotent_approve_completes_successfully` was renamed to `test_idempotent_approve_completes_after_first`. Meal status changed from `"completed"` → `"draft"`, test now validates: first approval returns 200, second immediate call is idempotent (200). Third call removed since approving an already-completed meal correctly returns 400 (matches `test_cannot_approve_completed_meal`).
+
+Current status: **157 passed, 0 failed, 1 skipped** against Docker PostgreSQL.

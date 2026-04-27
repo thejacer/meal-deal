@@ -44,7 +44,7 @@ class UserAIConfigCreate(UserAIConfigBase):
     openai_api_key: Optional[str] = Field(default=None, max_length=512)
     gemini_api_key: Optional[str] = Field(default=None, max_length=512)
     openrouter_api_key: Optional[str] = Field(default=None, max_length=512)
-    llama_cpp_url: str = Field(default="http://192.168.1.198:8080", max_length=512)
+    llama_cpp_url: str = Field(default="http://192.168.1.198:8085", max_length=512)
     llama_cpp_api_key: Optional[str] = Field(default=None, max_length=512)
     llama_cpp_use_mcp_search: bool = Field(
         default=False, description="Enable MCP Brave search grounding"
@@ -84,7 +84,7 @@ class UserAIConfigResponse(UserAIConfigBase):
     openai_api_key: str = "********"
     gemini_api_key: str = "********"
     openrouter_api_key: str = "********"
-    llama_cpp_url: str = Field(default="http://192.168.1.198:8080")
+    llama_cpp_url: str = Field(default="http://192.168.1.198:8085")
     llama_cpp_api_key: str = "********"
 
     # Model preferences (visible)
@@ -319,6 +319,13 @@ class CommitAndApproveRequest(BaseModel):
     )
     use_mcp_search: bool = Field(
         default=True, description="Use MCP Brave search for real recipes"
+    )
+    week_start: Optional[str] = Field(
+        default=None,
+        description=(
+            "Target week Monday in ISO format (YYYY-MM-DD). "
+            "Falls back to the current week when omitted."
+        ),
     )
 
 

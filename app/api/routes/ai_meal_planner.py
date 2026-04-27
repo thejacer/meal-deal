@@ -55,14 +55,14 @@ async def get_ai_config(
         return {
             "id": 0,
             "user_id": current_user_id,
-            "preferred_provider": "openai",
+            "preferred_provider": "llamacpp",
             "temperature": 0.7,
-            "max_tokens": 4000,
+            "max_tokens": -1,
             "openai_api_key": "********",
             "gemini_api_key": "********",
             "openrouter_api_key": "********",
-            "llama_cpp_url": "http://192.168.1.198:8080",
-            "llama_cpp_use_mcp_search": False,
+            "llama_cpp_url": "http://192.168.1.198:8085",
+            "llama_cpp_use_mcp_search": True,
             "openai_model": "gpt-4o-mini",
             "gemini_model": "gemini-1.5-flash",
             "openrouter_model": "google/gemini-2.0-flash-exp:free",
@@ -403,6 +403,46 @@ async def reroll_meal_slot(
         )
 
 
+@router.get("/tasks/queue-health", response_model=TaskQueueHealthResponse)
+async def get_task_queue_health(
+    current_user_id: int = Depends(get_current_user),
+    service: AIMealPlannerService = Depends(get_ai_service),
+) -> TaskQueueHealthResponse:
+    """Get task queue health and statistics.
+
+    Returns counts of queued, processing, and recently completed tasks.
+    Useful for monitoring system load and background job processing status.
+    """
+    from datetime import datetime, timedelta
+    from sqlmodel import func, select
+
+    from app.models.ai_provider import AIJobStatus, AITask
+
+    # Count queued tasks
+    stmt_queued = select(func.count()).where(AITask.status == AIJobStatus.QUEUED)
+    queued_count = service.session.exec(stmt_queued).one()
+
+    # Count processing tasks
+    stmt_processing = select(func.count()).where(
+        AITask.status == AIJobStatus.PROCESSING
+    )
+    processing_count = service.session.exec(stmt_processing).one()
+
+    # Count completed tasks in last 24 hours
+    cutoff_time = datetime.now() - timedelta(hours=24)
+    stmt_completed = select(func.count()).where(
+        AITask.status == AIJobStatus.COMPLETED, AITask.completed_at >= cutoff_time
+    )
+    completed_count = service.session.exec(stmt_completed).one()
+
+    return TaskQueueHealthResponse(
+        total_queued=queued_count or 0,
+        total_processing=processing_count or 0,
+        total_completed=completed_count or 0,
+        scheduler_status="running",
+    )
+
+
 @router.get("/tasks/{task_id}", response_model=AITaskResponse)
 async def get_task_status(
     task_id: int,
@@ -446,46 +486,6 @@ async def get_task_status(
         created_at=task.created_at,
         started_at=task.started_at,
         completed_at=task.completed_at,
-    )
-
-
-@router.get("/tasks/queue-health", response_model=TaskQueueHealthResponse)
-async def get_task_queue_health(
-    current_user_id: int = Depends(get_current_user),
-    service: AIMealPlannerService = Depends(get_ai_service),
-) -> TaskQueueHealthResponse:
-    """Get task queue health and statistics.
-
-    Returns counts of queued, processing, and recently completed tasks.
-    Useful for monitoring system load and background job processing status.
-    """
-    from datetime import datetime, timedelta
-    from sqlmodel import func, select
-
-    from app.models.ai_provider import AIJobStatus, AITask
-
-    # Count queued tasks
-    stmt_queued = select(func.count()).where(AITask.status == AIJobStatus.QUEUED)
-    queued_count = service.session.exec(stmt_queued).one()
-
-    # Count processing tasks
-    stmt_processing = select(func.count()).where(
-        AITask.status == AIJobStatus.PROCESSING
-    )
-    processing_count = service.session.exec(stmt_processing).one()
-
-    # Count completed tasks in last 24 hours
-    cutoff_time = datetime.now() - timedelta(hours=24)
-    stmt_completed = select(func.count()).where(
-        AITask.status == AIJobStatus.COMPLETED, AITask.completed_at >= cutoff_time
-    )
-    completed_count = service.session.exec(stmt_completed).one()
-
-    return TaskQueueHealthResponse(
-        total_queued=queued_count or 0,
-        total_processing=processing_count or 0,
-        total_completed=completed_count or 0,
-        scheduler_status="running",
     )
 
 
@@ -589,6 +589,7 @@ async def commit_and_approve_meal(
             day_of_week=request.day_of_week,
             slot=request.slot,
             use_mcp_search=request.use_mcp_search,
+            week_start_str=request.week_start,
         )
 
         # Kick off the approval job immediately (don't wait for the scheduler tick)
@@ -652,27 +653,31 @@ async def approve_meal_with_details(
     """
     try:
         # Queue the job instead of processing synchronously
-        task = service.queue_meal_approval(
+        result = service.queue_meal_approval(
             user_id=current_user_id,
             meal_id=meal_id,
             use_mcp_search=request.use_mcp_search,
         )
 
-        # Kick off execution immediately (don't wait for the scheduler tick)
-        import asyncio as _asyncio
-        from app.core.scheduler import get_scheduler as _get_scheduler
+        task_id = result["task_id"]
+        is_existing = not result["created"]
 
-        _asyncio.create_task(
-            _get_scheduler()._run_approval_with_timeout(task.id, current_user_id)
-        )
+        if not is_existing and task_id is not None:
+            # Kick off execution immediately (don't wait for the scheduler tick)
+            import asyncio as _asyncio
+            from app.core.scheduler import get_scheduler as _get_scheduler
+
+            _asyncio.create_task(
+                _get_scheduler()._run_approval_with_timeout(task_id, current_user_id)
+            )
 
         # Return immediately with task info for polling
         return {
             "success": True,
-            "task_id": task.id,
-            "status": task.status.value
-            if hasattr(task.status, "value")
-            else str(task.status),
+            "task_id": task_id,
+            "status": "completed"
+            if task_id is None
+            else ("queued" if is_existing else "processing"),
             "message": "Meal approval queued. Poll /ai-meal-planner/tasks/{task_id} for status.",
         }
     except ValueError as e:
@@ -705,4 +710,10 @@ async def unapprove_meal(
     try:
         return service.unapprove_meal(meal_id, current_user_id)
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        detail = str(e)
+        if "not found" in detail.lower():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=detail,
+            )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)

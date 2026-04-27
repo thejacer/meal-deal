@@ -332,7 +332,10 @@ async def get_current_week_plan(
     result = service.get_current_week_plan(current_user_id)
     if result is None:
         return {"week_plan": None, "meals": []}
-    return result
+    return {
+        "week_plan": {k: v for k, v in result.items() if k != "meals"},
+        "meals": result.get("meals", []),
+    }
 
 
 @router.post("/week-plan/{week_plan_id}/move-meal")
@@ -358,6 +361,8 @@ async def move_meal_in_plan(
         return result
     except MealNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -390,14 +395,16 @@ async def get_shared_week_plan(
     """Get a publicly shared week plan by share token (no authentication required)."""
     result = service.get_week_plan_by_share_token(token)
     if result is None:
-        raise HTTPException(status_code=404, detail="Shared plan not found or link has expired")
-    return result
+        raise HTTPException(
+            status_code=404, detail="Shared plan not found or link has expired"
+        )
+    return {"week_plan": result, "meals": result.get("meals", [])}
 
 
 @router.get("/week-plan/{week_plan_id}")
 async def get_week_plan_with_meals(
     week_plan_id: int,
-    current_user_id: Optional[int] = Depends(get_optional_current_user),
+    current_user_id: int = Depends(get_current_user),
     service: MealsService = Depends(get_meals_service),
 ) -> dict:
     """Get a week plan by ID with all assigned meals.
@@ -419,14 +426,14 @@ async def get_week_plan_with_meals(
     try:
         result = service.get_week_plan_with_meals(week_plan_id)
 
-        # Verify ownership if authenticated
-        if current_user_id is not None and result["user_id"] != current_user_id:
+        # Verify ownership for authenticated requests
+        if result["user_id"] != current_user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You are not authorized to view this week plan",
             )
 
-        return result
+        return {"week_plan": result, "meals": result.get("meals", [])}
     except MealNotFoundError:
         raise HTTPException(status_code=404, detail="Week plan not found")
 
@@ -434,22 +441,30 @@ async def get_week_plan_with_meals(
 @router.get("/ingredients/master-list")
 async def get_master_ingredients_list(
     current_user_id: int = Depends(get_current_user),
+    week_plan_ids: Optional[str] = Query(
+        default=None, description="Comma-separated list of week plan IDs to filter by"
+    ),
     service: MealsService = Depends(get_meals_service),
 ) -> dict:
     """Get aggregated master list of all ingredients from approved/completed meals.
 
     Returns a deduplicated, sorted list of all ingredients across all meals
     that have been approved (status=completed) for the current user.
-    Also returns a breakdown by meal for reference.
+    Also returns a breakdown by meal and an optional grouping by week.
 
     Args:
         current_user_id: ID of the authenticated user.
+        week_plan_ids: Optional comma-separated string of week plan IDs to filter by.
         service: MealsService instance.
 
     Returns:
-        Master ingredients list with counts and meal references.
+        Master ingredients list with counts, meal references, and
+        optional week groupings.
     """
-    result = service.get_master_ingredients_list(current_user_id)
+    ids = None
+    if week_plan_ids:
+        ids = [int(x) for x in week_plan_ids.split(",") if x.strip()]
+    result = service.get_master_ingredients_list(current_user_id, ids)
     return result
 
 
@@ -495,7 +510,8 @@ async def delete_meal(
     except SQLAlchemyError as e:
         logger.error(f"Database error deleting meal {meal_id}: {e}", exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Failed to delete meal due to a database error: {str(e)}"
+            status_code=500,
+            detail=f"Failed to delete meal due to a database error: {str(e)}",
         ) from e
     except Exception as e:
         logger.error(f"Unexpected error deleting meal {meal_id}: {e}", exc_info=True)

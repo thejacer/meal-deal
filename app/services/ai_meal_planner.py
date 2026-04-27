@@ -23,6 +23,7 @@ from app.models.ai_provider import (
     MealReroll,
     UserAIConfig,
 )
+from app.models.share import Share
 from app.models.meal import (
     Meal,
     STATUS_APPROVED,
@@ -120,16 +121,16 @@ class AIMealPlannerService:
         existing_config = self.session.exec(statement).first()
 
         defaults: dict[str, Any] = {
-            "preferred_provider": AIProvider.OPENAI.value,
+            "preferred_provider": "llamacpp",
             "openai_model": "gpt-4o-mini",
             "gemini_model": "gemini-1.5-flash",
             "openrouter_model": "google/gemini-2.0-flash-exp:free",
             "llama_cpp_model": "Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00003.gguf",
-            "llama_cpp_url": "http://192.168.1.198:8080",
+            "llama_cpp_url": "http://192.168.1.198:8085",
             "llama_cpp_api_key": "key",
-            "llama_cpp_use_mcp_search": False,
+            "llama_cpp_use_mcp_search": True,
             "temperature": 0.7,
-            "max_tokens": 4000,
+            "max_tokens": -1,
             # Auto-generation defaults
             "auto_generation_enabled": False,
             "auto_gen_leftovers_count": 2,
@@ -137,7 +138,10 @@ class AIMealPlannerService:
             "auto_gen_auto_approve": True,
         }
 
-        merged_data = {**defaults, **{k: v for k, v in config_data.items() if v != "********"}}
+        merged_data = {
+            **defaults,
+            **{k: v for k, v in config_data.items() if v != "********"},
+        }
 
         if existing_config:
             for key, value in merged_data.items():
@@ -153,6 +157,31 @@ class AIMealPlannerService:
         self.session.commit()
         self.session.refresh(config)
         return config
+
+    def _ensure_ai_config_exists(self, user_id: int) -> None:
+        """Create a default AI config row if none exists for the given user."""
+        config = self.get_user_ai_config(user_id)
+        if not config:
+            defaults: dict[str, Any] = {
+                "preferred_provider": "llamacpp",
+                "openai_model": "gpt-4o-mini",
+                "gemini_model": "gemini-1.5-flash",
+                "openrouter_model": "google/gemini-2.0-flash-exp:free",
+                "llama_cpp_model": "Qwen3.5-122B-A10B-UD-Q3_K_XL-00001-of-00003.gguf",
+                "llama_cpp_url": "http://192.168.1.198:8085",
+                "llama_cpp_api_key": "key",
+                "llama_cpp_use_mcp_search": True,
+                "temperature": 0.7,
+                "max_tokens": -1,
+                "auto_generation_enabled": False,
+                "auto_gen_leftovers_count": 2,
+                "auto_gen_favorites_count": 1,
+                "auto_gen_auto_approve": True,
+            }
+            config = UserAIConfig(user_id=user_id, **defaults)
+            self.session.add(config)
+            self.session.commit()
+            self.session.refresh(config)
 
     def _get_provider_config(self, user_config: UserAIConfig) -> dict[str, Any]:
         """Build provider config dictionary from user AI config."""
@@ -237,9 +266,8 @@ class AIMealPlannerService:
         task_id: Optional[int] = None,
     ) -> WeeklyPlanGenerationResult:
         """Generate a weekly meal plan using AI."""
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         api_key_field_name = f"{config.preferred_provider.value}_api_key"
         api_key = getattr(config, api_key_field_name, None)
@@ -385,9 +413,8 @@ class AIMealPlannerService:
 
         Returns dict with week_plan and list of draft meal info.
         """
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         api_key_field_name = f"{config.preferred_provider.value}_api_key"
         api_key = getattr(config, api_key_field_name, None)
@@ -544,7 +571,7 @@ class AIMealPlannerService:
                     "is_leftover": title_data.is_leftover,
                 }
                 meal = self._create_draft_meal(
-                    user_id, meal_entry, week_id, STATUS_DRAFT
+                    user_id, meal_entry, week_id, STATUS_APPROVED
                 )
                 self.session.flush()
                 wpm = WeekPlanMeal(
@@ -647,9 +674,8 @@ class AIMealPlannerService:
         The caller (background job) stores this in task.raw_response so the user
         can later commit the plan via commit_and_approve_meal().
         """
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         api_key_field_name = f"{config.preferred_provider.value}_api_key"
         api_key = getattr(config, api_key_field_name, None)
@@ -687,8 +713,13 @@ class AIMealPlannerService:
         }
 
         _ALL_DAYS = [
-            "Monday", "Tuesday", "Wednesday", "Thursday",
-            "Friday", "Saturday", "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
         ]
         all_pairs: List[tuple[str, str]] = [
             (day, slot) for day in _ALL_DAYS for slot in ("lunch", "dinner")
@@ -719,22 +750,25 @@ class AIMealPlannerService:
             pair = (day_str, slot_str)
             if pair in fav_pair_to_meal:
                 fav_meal = fav_pair_to_meal[pair]
-                slots.append({
-                    "day": day_str,
-                    "slot": slot_str,
-                    "title": fav_meal.title or "Favourite",
-                    "description": fav_meal.description,
-                    "cuisine_type": fav_meal.cuisine_type,
-                    "is_leftover": False,
-                    "is_favorite": True,
-                    "favorite_meal_id": fav_meal.id,
-                })
+                slots.append(
+                    {
+                        "day": day_str,
+                        "slot": slot_str,
+                        "title": fav_meal.title or "Favourite",
+                        "description": fav_meal.description,
+                        "cuisine_type": fav_meal.cuisine_type,
+                        "is_leftover": False,
+                        "is_favorite": True,
+                        "favorite_meal_id": fav_meal.id,
+                    }
+                )
             else:
                 title_data = ai_title_map.get(pair)
                 if title_data is None:
                     logger.warning(
                         "AI did not return a %s slot for %s — inserting placeholder",
-                        slot_str, day_str,
+                        slot_str,
+                        day_str,
                     )
                     title_data = MealTitleData(
                         day_of_week=day_str,
@@ -744,16 +778,18 @@ class AIMealPlannerService:
                         cuisine_type=None,
                         is_leftover=False,
                     )
-                slots.append({
-                    "day": day_str,
-                    "slot": slot_str,
-                    "title": title_data.title,
-                    "description": title_data.description,
-                    "cuisine_type": title_data.cuisine_type,
-                    "is_leftover": title_data.is_leftover,
-                    "is_favorite": False,
-                    "favorite_meal_id": None,
-                })
+                slots.append(
+                    {
+                        "day": day_str,
+                        "slot": slot_str,
+                        "title": title_data.title,
+                        "description": title_data.description,
+                        "cuisine_type": title_data.cuisine_type,
+                        "is_leftover": title_data.is_leftover,
+                        "is_favorite": False,
+                        "favorite_meal_id": None,
+                    }
+                )
 
         return {
             "week_start": week_start.isoformat(),
@@ -767,6 +803,7 @@ class AIMealPlannerService:
         day_of_week: str,
         slot: str,
         use_mcp_search: bool = True,
+        week_start_str: Optional[str] = None,
     ) -> dict:
         """Atomically commit a cached plan to the database and queue approval.
 
@@ -806,9 +843,19 @@ class AIMealPlannerService:
         if not slots_list:
             raise ValueError(f"Task {task_id} has no slot data in cached titles")
 
-        # Compute current week's Monday
-        today = date.today()
-        week_start = today - timedelta(days=today.weekday())
+        # Determine target week's Monday
+        if week_start_str:
+            from datetime import datetime as _dt
+
+            try:
+                week_start = _dt.fromisoformat(week_start_str).date()
+            except (ValueError, TypeError) as e:
+                raise ValueError(
+                    f"Invalid week_start format: {week_start_str} ({e})"
+                ) from None
+        else:
+            today = date.today()
+            week_start = today - timedelta(days=today.weekday())
 
         # 409 guard: one plan per user per week
         existing = self.session.exec(
@@ -853,20 +900,23 @@ class AIMealPlannerService:
                         slot=meal_slot,
                     )
                     self.session.add(wpm)
-                    meals_info.append({
-                        "id": fav_meal.id,
-                        "user_id": fav_meal.user_id,
-                        "day_of_week": day_str,
-                        "meal_type": slot_str,
-                        "title": fav_meal.title,
-                        "description": fav_meal.description,
-                        "cuisine_type": fav_meal.cuisine_type,
-                        "status": fav_meal.status,
-                        "is_leftover": False,
-                        "is_favorite": True,
-                        "created_at": fav_meal.created_at.isoformat()
-                        if fav_meal.created_at else None,
-                    })
+                    meals_info.append(
+                        {
+                            "id": fav_meal.id,
+                            "user_id": fav_meal.user_id,
+                            "day_of_week": day_str,
+                            "meal_type": slot_str,
+                            "title": fav_meal.title,
+                            "description": fav_meal.description,
+                            "cuisine_type": fav_meal.cuisine_type,
+                            "status": fav_meal.status,
+                            "is_leftover": False,
+                            "is_favorite": True,
+                            "created_at": fav_meal.created_at.isoformat()
+                            if fav_meal.created_at
+                            else None,
+                        }
+                    )
                     continue
 
             # AI-generated draft meal
@@ -877,7 +927,9 @@ class AIMealPlannerService:
                 "meal_type": slot_str,
                 "is_leftover": entry.get("is_leftover", False),
             }
-            meal = self._create_draft_meal(user_id, meal_entry, week_id, STATUS_DRAFT)
+            meal = self._create_draft_meal(
+                user_id, meal_entry, week_id, STATUS_APPROVED
+            )
             self.session.flush()
 
             wpm = WeekPlanMeal(
@@ -889,22 +941,28 @@ class AIMealPlannerService:
             self.session.add(wpm)
             ai_meals_created.append(meal)
 
-            meals_info.append({
-                "id": meal.id,
-                "user_id": meal.user_id,
-                "day_of_week": day_str,
-                "meal_type": slot_str,
-                "title": meal.title,
-                "description": meal.description,
-                "cuisine_type": meal.cuisine_type,
-                "status": meal.status,
-                "is_leftover": meal.is_leftover,
-                "is_favorite": False,
-                "created_at": meal.created_at.isoformat()
-                if meal.created_at else None,
-            })
+            meals_info.append(
+                {
+                    "id": meal.id,
+                    "user_id": meal.user_id,
+                    "day_of_week": day_str,
+                    "meal_type": slot_str,
+                    "title": meal.title,
+                    "description": meal.description,
+                    "cuisine_type": meal.cuisine_type,
+                    "status": meal.status,
+                    "is_leftover": meal.is_leftover,
+                    "is_favorite": False,
+                    "created_at": meal.created_at.isoformat()
+                    if meal.created_at
+                    else None,
+                }
+            )
 
-            if day_str.lower() == day_of_week.lower() and slot_str.lower() == slot.lower():
+            if (
+                day_str.lower() == day_of_week.lower()
+                and slot_str.lower() == slot.lower()
+            ):
                 target_meal_id = meal.id
 
         # Link leftover source_meal_id by title matching (same logic as titles-only generation)
@@ -918,9 +976,14 @@ class AIMealPlannerService:
         for m in ai_meals_created:
             if m.is_leftover and m.id and m.title:
                 raw_title = m.title.strip().lower()
-                for prefix in ("leftover ", "leftovers of ", "leftover: ", "leftovers: "):
+                for prefix in (
+                    "leftover ",
+                    "leftovers of ",
+                    "leftover: ",
+                    "leftovers: ",
+                ):
                     if raw_title.startswith(prefix):
-                        raw_title = raw_title[len(prefix):]
+                        raw_title = raw_title[len(prefix) :]
                         break
                 src_id = title_to_source_id.get(raw_title)
                 if src_id:
@@ -941,17 +1004,23 @@ class AIMealPlannerService:
             )
 
         # Queue recipe-generation approval for the requested slot
-        approval_task = self.queue_meal_approval(user_id, target_meal_id, use_mcp_search)
+        approval_result = self.queue_meal_approval(
+            user_id, target_meal_id, use_mcp_search
+        )
 
         logger.info(
             "Committed plan %d for user %d; queued approval task %d for %s/%s",
-            week_id, user_id, approval_task.id, day_of_week, slot,
+            week_id,
+            user_id,
+            approval_result["task_id"],
+            day_of_week,
+            slot,
         )
 
         return {
             "week_plan_id": week_id,
             "meals": meals_info,
-            "approval_task_id": approval_task.id,
+            "approval_task_id": approval_result["task_id"],
             "target_meal_id": target_meal_id,
         }
 
@@ -1034,9 +1103,8 @@ class AIMealPlannerService:
                     "meal": meal.model_dump(),
                 }
 
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         provider_cfg = self._get_provider_config(config)
         provider = get_ai_provider(config.preferred_provider, provider_cfg)
@@ -1111,11 +1179,207 @@ class AIMealPlannerService:
             "meal": meal.model_dump(),
         }
 
+    def _count_saved_meals_in_plan(self, week_plan_id: int) -> int:
+        """Count meals with status in ['approved', 'processing', 'completed'].
+
+        Used to determine if a plan should be considered 'saved' or revert to cache.
+
+        Args:
+            week_plan_id: The week plan ID to check.
+
+        Returns:
+            Count of saved meals (approved, processing, or completed).
+        """
+        from sqlalchemy import func
+
+        stmt = (
+            select(func.count(Meal.id))
+            .where(Meal.week_plan_id == week_plan_id)
+            .where(
+                Meal.status.in_(
+                    [STATUS_APPROVED, STATUS_PROCESSING, STATUS_COMPLETED]  # type: ignore[arg-type]
+                )
+            )
+        )
+        return self.session.exec(stmt).one()
+
+    def _get_week_plan_meals_as_dict(self, week_plan_id: int) -> list[dict]:
+        """Extract meal data for cache before deleting week plan structure.
+
+        Returns a flat list of all meals in the week plan with essential fields needed to
+        reconstruct the week view in frontend cache after DB deletion. Called from
+        unapprove_meal() when the current meal being unapproved would be the last
+        saved (approved/processing/completed) meal.
+
+        Args:
+            week_plan_id: The week plan ID to extract from.
+
+        Returns:
+            List of meal dicts with: {title, day_of_week, slot, status,
+               cuisine_type, is_leftover, created_at}
+        """
+        wpm_stmt = select(WeekPlanMeal).where(WeekPlanMeal.week_plan_id == week_plan_id)
+        wpm_entries = self.session.exec(wpm_stmt).all()
+
+        cached_meals: list[dict] = []
+        for wpm in wpm_entries:
+            meal = self.session.get(Meal, wpm.meal_id)
+            if not meal:
+                continue
+
+            slot_str = wpm.slot.value if hasattr(wpm.slot, "value") else str(wpm.slot)
+            day_str = (
+                wpm.day_of_week.value
+                if hasattr(wpm.day_of_week, "value")
+                else str(wpm.day_of_week)
+            )
+
+            cached_meals.append(
+                {
+                    "title": meal.title,
+                    "day_of_week": day_str,
+                    "slot": slot_str,
+                    "status": meal.status,
+                    "cuisine_type": meal.cuisine_type,
+                    "is_leftover": meal.is_leftover,
+                    "created_at": meal.created_at.isoformat()
+                    if meal.created_at
+                    else None,
+                }
+            )
+
+        return cached_meals
+
+    def _delete_week_plan_cascade(self, week_plan_id: int, user_id: int) -> dict:
+        """Delete week plan and all associated records when last saved meal is removed.
+
+        Called from unapprove_meal() when a meal is reverted to draft and this was the
+        LAST saved (approved/processing/completed) meal in the plan. Preserves any
+        completed meals as reusable favorites; only deletes draft/rejected meals.
+
+        Args:
+            week_plan_id: The week plan to delete.
+            user_id: User who triggered the deletion (for ownership verification).
+
+        Returns:
+            Dictionary with success status and cleanup summary.
+        """
+        from sqlalchemy import func
+
+        # 1. Get all WeekPlanMeal entries for this plan
+        wp_meals = self.session.exec(
+            select(WeekPlanMeal).where(WeekPlanMeal.week_plan_id == week_plan_id)
+        ).all()
+
+        meal_ids_to_preserve = set()  # Completed meals we'll keep as favorites
+
+        for wpm in wp_meals:
+            # Clear MealReroll references first (FK constraint)
+            rerolls = self.session.exec(
+                select(MealReroll).where(MealReroll.week_plan_slot_id == wpm.id)
+            ).all()
+            for reroll in rerolls:
+                reroll.week_plan_slot_id = None
+
+            meal = self.session.get(Meal, wpm.meal_id)
+            if meal and meal.status == STATUS_COMPLETED:
+                meal_ids_to_preserve.add(wpm.meal_id)
+
+            self.session.delete(wpm)
+
+        # 2. Clear AITask.result_week_plan_id references
+        tasks = self.session.exec(
+            select(AITask).where(AITask.result_week_plan_id == week_plan_id)
+        ).all()
+        for task in tasks:
+            task.result_week_plan_id = None
+
+        # 3. Delete only Draft/Rejected meals (preserve Completed ones)
+        draft_meals_stmt = (
+            select(Meal)
+            .where(Meal.week_plan_id == week_plan_id)
+            .where(
+                Meal.status.notin_([STATUS_COMPLETED])  # type: ignore[attr-defined]
+            )
+        )
+
+        for meal in self.session.exec(draft_meals_stmt).all():
+            # Verify ownership before deletion
+            if meal.user_id != user_id:
+                continue
+
+            # Clear AITask.result_meal_id references
+            for task in self.session.exec(
+                select(AITask).where(AITask.result_meal_id == meal.id)
+            ).all():
+                task.result_meal_id = None
+
+            # Delete Favorites referencing this meal
+            for fav in self.session.exec(
+                select(Favorite).where(Favorite.meal_id == meal.id)
+            ).all():
+                self.session.delete(fav)
+
+            # Delete Shares referencing this meal
+            for share in self.session.exec(
+                select(Share).where(Share.meal_id == meal.id)
+            ).all():
+                self.session.delete(share)
+
+            # Null out MealReroll.original_meal_id references
+            for reroll_orig in self.session.exec(
+                select(MealReroll).where(MealReroll.original_meal_id == meal.id)
+            ).all():
+                reroll_orig.original_meal_id = None
+
+            # Delete MealReroll records where this meal is the new_meal_id
+            for reroll_new in self.session.exec(
+                select(MealReroll).where(MealReroll.new_meal_id == meal.id)
+            ).all():
+                self.session.delete(reroll_new)
+
+            # Null out source_meal_id on leftover meals that copy from this one
+            for leftover in self.session.exec(
+                select(Meal).where(Meal.source_meal_id == meal.id)
+            ).all():
+                leftover.source_meal_id = None
+
+            self.session.delete(meal)
+
+        # 4. Delete the WeekPlan itself
+        week_plan = self.session.get(WeekPlan, week_plan_id)
+        if week_plan and week_plan.user_id == user_id:
+            self.session.delete(week_plan)
+
+        self.session.commit()
+
+        preserved_count = len(meal_ids_to_preserve)
+        logger.info(
+            f"Week plan {week_plan_id} deleted (preserved {preserved_count} completed meals). "
+            "Reason: last saved meal was reverted to draft"
+        )
+
+        return {
+            "success": True,
+            "message": "Plan deleted - no meals were approved",
+            "preserved_meals": preserved_count,
+        }
+
     def unapprove_meal(self, meal_id: int, user_id: int) -> dict:
         """Reset a completed/approved meal back to draft status for re-generation.
 
         Clears all recipe fields (instructions, ingredients, etc.) so the meal
-        can be rerolled or re-approved from scratch.
+        can be rerolled or re-approved from scratch. If this was the last saved
+        meal in the week plan, extracts all meal data into cache first, then
+        cascade deletes the entire plan structure from DB.
+
+        Args:
+            meal_id: The meal ID to unapprove.
+            user_id: User performing the action.
+
+        Returns:
+            Dictionary with success status, updated meal data, plan_deleted flag,
+            and cached_meals array if the week plan was deleted.
         """
         meal = self.session.get(Meal, meal_id)
         if not meal:
@@ -1127,7 +1391,21 @@ class AIMealPlannerService:
                 f"Meal {meal_id} has status '{meal.status}' and cannot be unapproved."
             )
 
-        meal.status = STATUS_DRAFT
+        week_plan_id = meal.week_plan_id
+
+        # Count saved meals BEFORE changing status to determine if plan will be empty
+        cached_meals: list[dict] = []
+        plan_will_be_empty = False
+        if week_plan_id:
+            current_saved_count = self._count_saved_meals_in_plan(week_plan_id)
+            plan_will_be_empty = current_saved_count == 1
+
+            # If this meal is the last saved one, extract ALL meals to cache first
+            if plan_will_be_empty:
+                cached_meals = self._get_week_plan_meals_as_dict(week_plan_id)
+
+        # Change meal status to approved for re-generation
+        meal.status = STATUS_APPROVED
         meal.approved_at = None
         meal.instructions = None
         meal.ingredients_json = None
@@ -1135,11 +1413,32 @@ class AIMealPlannerService:
         meal.servings = None
         meal.source_url = None
         self.session.add(meal)
+
+        # If plan will be empty, cascade delete AFTER saving this meal's draft status
+        if week_plan_id and plan_will_be_empty:
+            self.session.commit()  # Commit the status change first
+            self._delete_week_plan_cascade(week_plan_id, user_id)
+
+            logger.info(
+                f"Week plan {week_plan_id} deleted via unapprove (meal {meal_id}). "
+                f"Cached {len(cached_meals)} meals for frontend storage."
+            )
+
+            return {
+                "success": True,
+                "plan_deleted": True,
+                "cached_meals": cached_meals,
+            }
+
         self.session.commit()
         self.session.refresh(meal)
 
         logger.info(f"Meal {meal_id} unapproved and reset to draft by user {user_id}")
-        return {"success": True, "meal": meal.model_dump()}
+        return {
+            "success": True,
+            "meal": meal.model_dump(),
+            "plan_deleted": False,
+        }
 
     def _create_draft_meal(
         self, user_id: int, meal_data: dict, week_plan_id: int, status: str
@@ -1226,9 +1525,8 @@ class AIMealPlannerService:
         use_leftovers: bool = False,
     ) -> Meal:
         """Generate a single meal using AI."""
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         api_key_field_name = f"{config.preferred_provider.value}_api_key"
         api_key = getattr(config, api_key_field_name, None)
@@ -1297,9 +1595,8 @@ class AIMealPlannerService:
         keep_instructions: bool = True,
     ) -> Meal:
         """Generate an alternative meal."""
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         api_key_field_name = f"{config.preferred_provider.value}_api_key"
         api_key = getattr(config, api_key_field_name, None)
@@ -1367,7 +1664,7 @@ class AIMealPlannerService:
             servings=None,
             is_ai_generated=True,
             week_plan_id=wp_id,
-            status=STATUS_DRAFT,
+            status=STATUS_APPROVED,
         )
         self.session.add(new_meal)
         self.session.flush()  # assign new_meal.id before referencing it below
@@ -1427,9 +1724,8 @@ class AIMealPlannerService:
 
         seed = random.randint(1, 9999)
 
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         provider_cfg = self._get_provider_config(config)
         provider_name = config.preferred_provider.value
@@ -1525,9 +1821,8 @@ class AIMealPlannerService:
         Any existing QUEUED or PROCESSING title-generation tasks for this user
         are cancelled before the new one is created, preventing concurrent runs.
         """
+        self._ensure_ai_config_exists(user_id)
         config = self.get_user_ai_config(user_id)
-        if not config:
-            raise UserAIConfigNotFoundError(user_id)
 
         # Cancel any existing in-flight tasks so we never run two generations
         # for the same user simultaneously (which saturates the local LLM server).
@@ -1591,11 +1886,15 @@ class AIMealPlannerService:
         user_id: int,
         meal_id: int,
         use_mcp_search: bool = True,
-    ) -> AITask:
+    ) -> dict[str, Any]:
         """Queue meal approval as a background job.
 
         Creates an AITask record and returns immediately without processing.
         The actual job will be processed by the scheduler/background worker.
+
+        Returns a dict with keys: task_id, created (bool), existing_task_id (int|None).
+        Idempotency: if a parallel approval is already queued/processing for this meal,
+        returns the existing task instead of creating a duplicate.
         """
         meal = self.session.get(Meal, meal_id)
         if not meal:
@@ -1605,6 +1904,39 @@ class AIMealPlannerService:
 
         allowed_statuses = [STATUS_DRAFT, STATUS_APPROVED, STATUS_PROCESSING]
         if meal.status not in allowed_statuses:
+            raise ValueError(
+                f"Cannot queue approval for meal with status '{meal.status}'. "
+                f"Only draft or processing meals can be approved."
+            )
+
+            # Check for an active existing task for this specific meal.
+            existing_tasks = (
+                self.session.execute(
+                    select(AITask).where(
+                        AITask.user_id == user_id,
+                        AITask.task_type == "meal_approval",
+                        AITask.status.in_(["queued", "processing"]),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for t in existing_tasks:
+                try:
+                    params = json.loads(t.parameters_json)
+                    if str(params.get("meal_id")) == str(meal_id):
+                        logger.info(
+                            f"Idempotent queue request for meal {meal_id} — "
+                            f"returning existing task {t.id} (status {t.status})"
+                        )
+                        return {
+                            "task_id": t.id,
+                            "created": False,
+                            "existing_task_id": t.id,
+                        }
+                except (json.JSONDecodeError, KeyError):
+                    continue
+
             raise ValueError(
                 f"Cannot queue approval for meal with status '{meal.status}'. "
                 "Only draft, approved, or processing meals can be queued."
@@ -1633,7 +1965,7 @@ class AIMealPlannerService:
         self.session.commit()
 
         logger.info(f"Queued meal approval task {task.id} for meal {meal_id}")
-        return task
+        return {"task_id": task.id, "created": True, "existing_task_id": None}
 
     # -------------------------------------------------------------------------
     # Background Job Worker Methods
@@ -1722,7 +2054,8 @@ class AIMealPlannerService:
                     except Exception as approve_err:
                         logger.warning(
                             "Could not queue auto-approval for meal %d: %s",
-                            meal_id_val, approve_err,
+                            meal_id_val,
+                            approve_err,
                         )
 
                 return WeeklyPlanGenerationResult(
@@ -1761,7 +2094,8 @@ class AIMealPlannerService:
                 slot_count = len(titles_data.get("slots", []))
                 logger.info(
                     "Title generation job %d completed: %d slots cached (no DB plan yet)",
-                    task_id, slot_count,
+                    task_id,
+                    slot_count,
                 )
                 return WeeklyPlanGenerationResult(
                     week_plan=None,  # type: ignore[arg-type]
@@ -1837,7 +2171,7 @@ class AIMealPlannerService:
 
             meal = self.session.get(Meal, meal_id)
             if meal and meal.status == "processing":
-                meal.status = STATUS_DRAFT
+                meal.status = STATUS_APPROVED
                 self.session.add(meal)
                 self.session.commit()
 

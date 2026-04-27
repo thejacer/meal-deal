@@ -74,16 +74,16 @@ export function AISettingsPage() {
   const [geminiKey, setGeminiKey] = useState(MASKED);
   const [openrouterKey, setOpenrouterKey] = useState(MASKED);
   const [llamaKey, setLlamaKey] = useState(MASKED);
-  const [llamaUrl, setLlamaUrl] = useState('http://192.168.1.198:8080');
+  const [llamaUrl, setLlamaUrl] = useState('http://192.168.1.198:8085');
   const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini');
   const [geminiModel, setGeminiModel] = useState('gemini-1.5-flash');
   const [openrouterModel, setOpenrouterModel] = useState('google/gemini-2.0-flash-exp:free');
   const [llamaModel, setLlamaModel] = useState('llama-3.1-8b-instruct');
   const [temperature, setTemperature] = useState(0.7);
-  const [maxTokens, setMaxTokens] = useState(4000);
+  const [maxTokens, setMaxTokens] = useState(-1);
   // Raw string so the user can backspace freely without the field snapping
-  const [maxTokensRaw, setMaxTokensRaw] = useState('4000');
-  const [llamaUseMcpSearch, setLlamaUseMcpSearch] = useState(false);
+  const [maxTokensRaw, setMaxTokensRaw] = useState('-1');
+  const [llamaUseMcpSearch, setLlamaUseMcpSearch] = useState(true);
   
   // Auto-generation settings state
   const [autoGenEnabled, setAutoGenEnabled] = useState(false);
@@ -289,7 +289,7 @@ export function AISettingsPage() {
               label="LlamaCpp Server URL"
               value={llamaUrl}
               onChange={(e) => setLlamaUrl(e.target.value)}
-              placeholder="http://192.168.1.198:8080"
+              placeholder="http://192.168.1.198:8085"
             />
             <ApiKeyField
               label="API Key (optional)"

@@ -2,9 +2,8 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import SQLModel, Session, create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlmodel import Session
 
 from app.main import app
 from app.api.routes import auth as auth_module
@@ -16,31 +15,18 @@ from app.services.meals_service import MealsService
 # ── shared fixtures ──────────────────────────────────────────────────────────
 
 
-@pytest.fixture(scope="module")
-def test_engine():
-    """In-memory SQLite engine for security tests (StaticPool for shared memory)."""
-    import app.models.user  # noqa: F401
-    import app.models.token  # noqa: F401
-    import app.models.meal  # noqa: F401
-
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    yield engine
-    SQLModel.metadata.drop_all(engine)
-
-
 @pytest.fixture()
-def db_session(test_engine):
-    """Database session for a single test."""
-    SessionFactory = sessionmaker(bind=test_engine, class_=Session)
-    session = SessionFactory()
+def db_session():
+    """Database session for a single test — uses rollback on top of root truncate."""
+    import app.core.db as db_module
+
+    connection = db_module.engine.connect()
+    transaction = connection.begin()
+    session = Session(bind=connection)
     yield session
-    session.rollback()
     session.close()
+    transaction.rollback()
+    connection.close()
 
 
 @pytest.fixture()
